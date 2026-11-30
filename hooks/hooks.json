@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/twig-worktree-guard.sh"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/twig-worktree-guard.py\""
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/worktree-cache-cleanup.sh"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worktree-cache-cleanup.py\""
           }
         ]
       }
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/session-disk-check.sh"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session-disk-check.py\""
           }
         ]
       }

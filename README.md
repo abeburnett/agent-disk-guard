@@ -1,12 +1,22 @@
 # agent-disk-guard
 
-**Stop parallel AI coding agents from filling your Mac's SSD — without closing a single running session.**
+**Stop parallel AI coding agents from filling your SSD — without closing a single running session.**
 
-If you run parallel Claude Code, Codex, Cursor, or Gemini sessions on macOS (especially with Xcode, iOS Simulators, or Playwright), your internal SSD will quietly march to 99% full — even if you plugged in an external SSD and told your agents to use it.
+If you run parallel Claude Code, Codex, Cursor, or Gemini sessions (especially with Xcode, iOS Simulators, Playwright, or multi-worktree repos), your internal SSD will quietly march to 99% full — even if you plugged in an external SSD and told your agents to use it.
 
-Prompting agents to "watch disk space" fails silently. `agent-disk-guard` replaces prompt wishes with **mechanical guardrails**: a 5-second read-only forensic audit, an `lsof`-guarded allowlisted cache reclaimer, APFS copy-on-write worktree enforcement, centralized build caches with shared SPM checkouts, bounded capture retention, and a low-priority daily `launchd` janitor.
+Prompting agents to "watch disk space" fails silently. `agent-disk-guard` replaces prompt wishes with **mechanical guardrails**: a fast read-only forensic audit, an `lsof`/process-guarded allowlisted cache reclaimer, copy-on-write worktree enforcement (`git-twig` on APFS, XFS, Btrfs, and Windows Dev Drive ReFS), centralized build caches with shared SPM checkouts, bounded capture retention, and a low-priority daily janitor (`launchd` / `systemd` / Task Scheduler).
 
-Works out of the box on **Single-Drive MacBooks** (internal SSD only) and scales automatically to **Dual-Drive setups** (external Thunderbolt/USB4 APFS SSD with fail-fast mount guards).
+Works out of the box on **Single-Drive laptops** (internal SSD only) and scales automatically to **Dual-Drive setups** (external SSD / Windows Dev Drive with fail-fast mount guards).
+
+## Platform Support
+
+| Platform | Status | CoW Worktrees (`git-twig`) | Daily Janitor | Live Safety & External Drives |
+| --- | --- | --- | --- | --- |
+| **macOS** | **Tested** | APFS (`clonefile`) | `launchd` LaunchAgent | PID-filtered `lsof` + `ps`, `/Volumes/*` auto-detect, optional `simlock` |
+| **Linux** | **Implemented (untested — PRs welcome)** | XFS (`reflink=1`) / Btrfs | `systemd --user` timer | `lsof` or `/proc` fallback + `ps`, `/media` & `/mnt` auto-detect |
+| **Windows** | **Implemented (untested — PRs welcome)** | Windows 11 ReFS / Dev Drive | Task Scheduler (`schtasks`) | PowerShell process scan + OS locks + mtime, `D:`–`Z:` drive auto-detect |
+
+> Linux and Windows support is cleanly implemented in [`platform_os.py`](lib/agent_disk_guard/platform_os.py) with cross-platform Python Claude Code hooks, but has only been live-tested on macOS so far. Issues and PRs from Linux/Windows users are very welcome!
 
 ---
 
@@ -105,9 +115,9 @@ chmod +x /path/to/repo/.git/hooks/pre-commit
 
 `agent-disk-guard` works standalone with stock macOS tools, and unlocks extra superpowers when paired with:
 
-- **[`git-twig`](https://github.com/leostera/git-twig)** by Leandro Ostera — verified APFS copy-on-write git worktrees (`brew tap leostera/git-twig https://github.com/leostera/git-twig && brew install leostera/git-twig/git-twig`).
-- **`simlock`** (for iOS developers) — isolated simulator lease pools with automatic idle shutdown/delete TTLs and zero-lease deferred cutover onto external SSDs.
-- **SkillCanary** — vets agent skills before installation (`skills/agent-disk-guard` is written to pass static + AI review cleanly).
+- **[`git-twig`](https://github.com/leostera/git-twig)** by Leandro Ostera — verified copy-on-write git worktrees across macOS APFS, Linux XFS/Btrfs, and Windows 11 Dev Drive ReFS (`brew install leostera/git-twig/git-twig`, `scoop`, or `npm i -g git-twig`).
+- **`simlock`** (optional, macOS/iOS developers) — isolated simulator lease pools with automatic idle shutdown/delete TTLs and zero-lease deferred cutover onto external SSDs.
+- **[SkillCanary](https://github.com/abeburnett/canary)** — pre-context security gate for AI skills (quarantines packages, scans raw UTF-8 + invisible Unicode + hidden HTML comments + runs an isolated zero-tool AI review with a native macOS live progress HUD and cross-platform support). `skills/agent-disk-guard` passes `canary check` with `LIKELY_SAFE` (`score 0`).
 
 ---
 

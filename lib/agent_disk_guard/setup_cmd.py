@@ -14,6 +14,11 @@ from .config import (
     detect_external_drives,
     save_config,
 )
+from .platform_os import (
+    install_daily_scheduler,
+    os_name,
+    scheduler_status,
+)
 from .safety import internal_volume_mount, is_mounted_writable, volume_stats
 from .simlock_helper import active_leases, configure_simlock, simlock_installed
 
@@ -83,9 +88,9 @@ def run_doctor(cfg: dict[str, Any]) -> int:
     mount = internal_volume_mount()
     internal = volume_stats(mount)
     ext = cfg.get("external_drive")
-    plist = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHAGENT_LABEL}.plist"
 
     print("=== agent-disk-guard doctor ===")
+    print(f"Platform:         {os_name()}")
     print(f"Config file:      {config_path()} ({'exists' if config_path().is_file() else 'default/not saved yet'})")
     print(f"Operating mode:   {cfg.get('mode')}")
     print(f"Internal SSD:     {internal['free_gib']:.1f} GiB free / {internal['total_gib']:.1f} GiB ({internal['used_pct']:.0f}% used)")
@@ -101,59 +106,18 @@ def run_doctor(cfg: dict[str, Any]) -> int:
     print(f"Runs root:        {cfg.get('runs_root')}")
     print(f"Archive root:     {cfg.get('archive_root') or 'disabled (single-drive)'}")
     print(f"Workspace roots:  {', '.join(cfg.get('workspace_roots', [])) or '(none detected)'}")
-    print(f"git-twig:         {shutil.which('git-twig') or 'not installed (recommended: brew install leostera/git-twig/git-twig)'}")
+    print(f"git-twig:         {shutil.which('git-twig') or 'not installed (recommended: brew install leostera/git-twig/git-twig or scoop/npm)'}")
     if simlock_installed():
         leases = active_leases()
         print(f"simlock:          {shutil.which('simlock')} ({len(leases)} active lease(s))")
     else:
-        print("simlock:          not installed (optional, recommended for iOS simulator isolation)")
-    print(f"Daily janitor:    {'installed at ' + str(plist) if plist.is_file() else 'not installed (run `agent-disk-guard setup --install-janitor`)'}")
+        print("simlock:          not installed (optional, recommended for macOS/iOS simulator isolation)")
+    print(f"Daily janitor:    {scheduler_status(LAUNCHAGENT_LABEL)}")
     return 0
 
 
-def _install_launchagent(bin_path: Path) -> Path:
-    agents_dir = Path.home() / "Library" / "LaunchAgents"
-    logs_dir = Path.home() / "Library" / "Logs"
-    agents_dir.mkdir(parents=True, exist_ok=True)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    plist_path = agents_dir / f"{LAUNCHAGENT_LABEL}.plist"
-    log_path = logs_dir / "agent-disk-guard-janitor.log"
-    plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{LAUNCHAGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{bin_path}</string>
-    <string>janitor</string>
-  </array>
-  <key>StartCalendarInterval</key>
-  <dict>
-    <key>Hour</key>
-    <integer>4</integer>
-    <key>Minute</key>
-    <integer>15</integer>
-  </dict>
-  <key>LowPriorityIO</key>
-  <true/>
-  <key>Nice</key>
-  <integer>10</integer>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>StandardOutPath</key>
-  <string>{log_path}</string>
-  <key>StandardErrorPath</key>
-  <string>{log_path}</string>
-</dict>
-</plist>
-"""
-    plist_path.write_text(plist_xml, encoding="utf-8")
-    uid = os.getuid()
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LAUNCHAGENT_LABEL}"], stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=False)
-    return plist_path
+def _install_launchagent(bin_path: Path) -> str:
+    return install_daily_scheduler(bin_path, label=LAUNCHAGENT_LABEL)
 
 
 def run_setup(
@@ -206,8 +170,8 @@ def run_setup(
 
     if install_janitor:
         cli_bin = bin_path or Path(sys.argv[0]).resolve()
-        plist = _install_launchagent(cli_bin)
-        print(f"Installed daily 04:15 background janitor LaunchAgent at {plist}")
+        sched = _install_launchagent(cli_bin)
+        print(f"Installed daily 04:15 background janitor: {sched}")
 
     print()
     print("Recommended companion tools:")

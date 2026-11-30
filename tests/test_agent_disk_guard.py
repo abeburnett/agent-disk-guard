@@ -21,6 +21,7 @@ from agent_disk_guard.archives import run_archive_logs  # noqa: E402
 from agent_disk_guard.cache_path import MountGuardError, resolve_path  # noqa: E402
 from agent_disk_guard.captures import prune_captures  # noqa: E402
 from agent_disk_guard.config import default_config  # noqa: E402
+from agent_disk_guard import platform_os  # noqa: E402
 from agent_disk_guard.reclaim import is_allowed_target, run_reclaim  # noqa: E402
 
 
@@ -246,7 +247,7 @@ class ArchiveLogsTests(unittest.TestCase):
 
 class HookAndCliTests(unittest.TestCase):
     def test_twig_hook_blocks_raw_worktree_add_and_allows_twig_new(self) -> None:
-        hook = REPO_ROOT / "hooks" / "twig-worktree-guard.sh"
+        hooks = [REPO_ROOT / "hooks" / "twig-worktree-guard.sh", REPO_ROOT / "hooks" / "twig-worktree-guard.py"]
         with tempfile.TemporaryDirectory() as fakebin:
             # Ensure git-twig appears installed inside PATH for deterministic test
             fake_twig = Path(fakebin) / "git-twig"
@@ -255,39 +256,56 @@ class HookAndCliTests(unittest.TestCase):
             env = dict(os.environ)
             env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
 
-            # 1. Raw git worktree add -> denied
-            p_bad = subprocess.run(
-                [str(hook)],
-                input=json.dumps({"tool_input": {"command": "git worktree add -b feat/x ../x main"}}),
-                text=True,
-                capture_output=True,
-                env=env,
-            )
-            self.assertEqual(p_bad.returncode, 0)
-            data = json.loads(p_bad.stdout)
-            self.assertEqual(data["hookSpecificOutput"]["permissionDecision"], "deny")
+            for hook in hooks:
+                cmd = [sys.executable, str(hook)] if hook.suffix == ".py" else [str(hook)]
+                with self.subTest(hook=hook.name):
+                    # 1. Raw git worktree add -> denied
+                    p_bad = subprocess.run(
+                        cmd,
+                        input=json.dumps({"tool_input": {"command": "git worktree add -b feat/x ../x main"}}),
+                        text=True,
+                        capture_output=True,
+                        env=env,
+                    )
+                    self.assertEqual(p_bad.returncode, 0)
+                    data = json.loads(p_bad.stdout)
+                    self.assertEqual(data["hookSpecificOutput"]["permissionDecision"], "deny")
 
-            # 2. git twig new -> allowed (empty stdout)
-            p_ok = subprocess.run(
-                [str(hook)],
-                input=json.dumps({"tool_input": {"command": "git twig new -b feat/x ../x main"}}),
-                text=True,
-                capture_output=True,
-                env=env,
-            )
-            self.assertEqual(p_ok.returncode, 0)
-            self.assertEqual(p_ok.stdout.strip(), "")
+                    # 2. git twig new -> allowed (empty stdout)
+                    p_ok = subprocess.run(
+                        cmd,
+                        input=json.dumps({"tool_input": {"command": "git twig new -b feat/x ../x main"}}),
+                        text=True,
+                        capture_output=True,
+                        env=env,
+                    )
+                    self.assertEqual(p_ok.returncode, 0)
+                    self.assertEqual(p_ok.stdout.strip(), "")
 
-            # 3. Sparse --no-checkout -> allowed
-            p_sparse = subprocess.run(
-                [str(hook)],
-                input=json.dumps({"tool_input": {"command": "git worktree add --detach --no-checkout /tmp/wt main"}}),
-                text=True,
-                capture_output=True,
-                env=env,
-            )
-            self.assertEqual(p_sparse.returncode, 0)
-            self.assertEqual(p_sparse.stdout.strip(), "")
+                    # 3. Sparse --no-checkout -> allowed
+                    p_sparse = subprocess.run(
+                        cmd,
+                        input=json.dumps({"tool_input": {"command": "git worktree add --detach --no-checkout /tmp/wt main"}}),
+                        text=True,
+                        capture_output=True,
+                        env=env,
+                    )
+                    self.assertEqual(p_sparse.returncode, 0)
+                    self.assertEqual(p_sparse.stdout.strip(), "")
+
+    def test_cross_platform_paths(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(sys, "platform", "linux"):
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "/linux/cache", "XDG_CONFIG_HOME": "/linux/cfg"}):
+                self.assertEqual(platform_os.os_name(), "linux")
+                self.assertEqual(str(platform_os.default_local_cache_base()), "/linux/cache/agent-disk-guard")
+                self.assertEqual(str(platform_os.default_config_path()), "/linux/cfg/agent-disk-guard/config.json")
+        with mock.patch.object(sys, "platform", "win32"):
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": "/win/local", "APPDATA": "/win/roam"}):
+                self.assertEqual(platform_os.os_name(), "windows")
+                self.assertEqual(str(platform_os.default_local_cache_base()), "/win/local/agent-disk-guard")
+                self.assertEqual(str(platform_os.default_config_path()), "/win/roam/agent-disk-guard/config.json")
 
     def test_pre_commit_size_guard_blocks_xcresult_and_oversized(self) -> None:
         hook = REPO_ROOT / "templates" / "pre-commit-size-guard.sh"

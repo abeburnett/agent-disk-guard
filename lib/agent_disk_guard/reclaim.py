@@ -16,6 +16,7 @@ import shutil
 import time
 from typing import Any
 
+from .platform_os import agent_tmp_roots, chrome_headless_roots, is_macos
 from .safety import (
     collect_live_state,
     dir_kb,
@@ -40,22 +41,24 @@ DERIVED_DIR_RE = re.compile(
 
 
 def _chrome_clone_roots() -> list[str]:
+    if not is_macos():
+        return []
     return [
         os.path.realpath(p)
         for p in glob.glob("/private/var/folders/*/*/X/com.google.Chrome.code_sign_clone")
     ]
 
 
-def _claude_tmp_root() -> str:
-    return f"/private/tmp/claude-{os.getuid()}"
+def _claude_tmp_roots() -> list[str]:
+    return [os.path.realpath(p) for p in agent_tmp_roots() if os.path.exists(p)]
 
 
 def _global_dd_root(home: str) -> str:
     return os.path.realpath(os.path.join(home, "Library", "Developer", "Xcode", "DerivedData"))
 
 
-def _chrome_headless_root(home: str) -> str:
-    return os.path.realpath(os.path.join(home, "Library", "Application Support", "Google", "Chrome-headless"))
+def _chrome_headless_dirs(home: str) -> list[str]:
+    return [os.path.realpath(p) for p in chrome_headless_roots(home) if os.path.isdir(p)]
 
 
 def _claude_sim_builds_root(home: str) -> str:
@@ -88,27 +91,27 @@ def is_allowed_target(raw_path: str, cfg: dict[str, Any], home: str | None = Non
     if parent == global_dd and base not in GLOBAL_DD_PROTECTED and not base.endswith(".noindex"):
         return True, "global Xcode DerivedData"
 
-    # 3. Claude Code per-UID /private/tmp/claude-<uid> scratchpad caches & stale sessions
-    claude_tmp = _claude_tmp_root()
-    if is_under(real, claude_tmp):
-        if os.path.basename(parent) == "scratchpad" and (
-            base.startswith("dd") or base in ("mstrial", "cfrt", "wt-perf")
-        ):
-            return True, "agent scratchpad cache"
-        rel = os.path.relpath(real, claude_tmp)
-        parts = rel.split(os.sep)
-        if len(parts) == 2 and re.match(r"^[0-9a-f-]{36}$", parts[1]):
-            return True, "stale agent temp session"
+    # 3. Claude Code / agent temp scratchpad caches & stale sessions
+    for claude_tmp in _claude_tmp_roots():
+        if is_under(real, claude_tmp):
+            if os.path.basename(parent) == "scratchpad" and (
+                base.startswith("dd") or base in ("mstrial", "cfrt", "wt-perf")
+            ):
+                return True, "agent scratchpad cache"
+            rel = os.path.relpath(real, claude_tmp)
+            parts = rel.split(os.sep)
+            if len(parts) == 2 and re.match(r"^[0-9a-f-]{36}$", parts[1]):
+                return True, "stale agent temp session"
 
-    # 4. Obsolete Chrome code_sign_clone.<rand> directories
+    # 4. Obsolete Chrome code_sign_clone.<rand> directories (macOS)
     for croot in _chrome_clone_roots():
         if parent == croot and base.startswith("code_sign_clone."):
             return True, "obsolete Chrome code_sign_clone"
 
-    # 5. Orphaned Chrome-headless / Playwright scoped_dir* profiles
-    chrome_headless = _chrome_headless_root(real_home)
-    if os.path.isdir(chrome_headless) and parent == chrome_headless and base.startswith("scoped_dir"):
-        return True, "orphaned Chrome-headless profile"
+    # 5. Orphaned Chrome-headless / Playwright scoped_dir* profiles (macOS, Linux, Windows)
+    for chrome_headless in _chrome_headless_dirs(real_home):
+        if parent == chrome_headless and base.startswith("scoped_dir"):
+            return True, "orphaned Chrome-headless profile"
 
     # 6. Centralized BuildCache/<repo>/<slot> (never SourcePackages)
     bc_root = cfg.get("build_cache_root")
@@ -156,9 +159,8 @@ def discover_targets(cfg: dict[str, Any], janitor: bool = False, home: str | Non
             if os.path.basename(os.path.dirname(entry)) != "SourcePackages":
                 found.append(entry)
 
-    # 3. Claude /private/tmp scratchpads
-    claude_tmp = _claude_tmp_root()
-    if os.path.isdir(claude_tmp):
+    # 3. Claude / agent temp scratchpads
+    for claude_tmp in _claude_tmp_roots():
         for pat in (
             os.path.join(claude_tmp, "*", "*", "scratchpad", "dd*"),
             os.path.join(claude_tmp, "*", "*", "scratchpad", "mstrial"),
@@ -169,7 +171,7 @@ def discover_targets(cfg: dict[str, Any], janitor: bool = False, home: str | Non
         if janitor:
             found.extend(sorted(glob.glob(os.path.join(claude_tmp, "*", "*"))))
 
-    # 4. Global Xcode DerivedData
+    # 4. Global Xcode DerivedData (macOS)
     global_dd = _global_dd_root(real_home)
     if os.path.isdir(global_dd):
         entries = []
@@ -184,7 +186,7 @@ def discover_targets(cfg: dict[str, Any], janitor: bool = False, home: str | Non
         for _, p in entries[keep_n:]:
             found.append(p)
 
-    # 5. Chrome code_sign_clone
+    # 5. Chrome code_sign_clone (macOS)
     for croot in _chrome_clone_roots():
         try:
             for e in os.scandir(croot):
@@ -193,9 +195,8 @@ def discover_targets(cfg: dict[str, Any], janitor: bool = False, home: str | Non
         except OSError:
             pass
 
-    # 6. Chrome-headless orphaned scoped_dir* profiles
-    chrome_headless = _chrome_headless_root(real_home)
-    if os.path.isdir(chrome_headless):
+    # 6. Chrome-headless orphaned scoped_dir* profiles (macOS, Linux, Windows)
+    for chrome_headless in _chrome_headless_dirs(real_home):
         try:
             for e in os.scandir(chrome_headless):
                 if e.name.startswith("scoped_dir") and e.is_dir(follow_symlinks=False):

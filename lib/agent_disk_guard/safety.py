@@ -42,29 +42,17 @@ ACTIVE_BUILD_KEYWORDS = (
 )
 
 
-def internal_volume_mount() -> str:
-    return "/System/Volumes/Data" if os.path.isdir("/System/Volumes/Data") else "/"
-
-
-def volume_stats(mount: str) -> dict[str, float]:
-    st = os.statvfs(mount)
-    total = (st.f_blocks * st.f_frsize) / (1024 ** 3)
-    free = (st.f_bavail * st.f_frsize) / (1024 ** 3)
-    used_pct = ((total - free) / total * 100.0) if total > 0 else 0.0
-    return {"total_gib": total, "free_gib": free, "used_pct": used_pct}
+from .platform_os import (
+    internal_volume_mount,
+    is_linux,
+    is_volume_mounted_writable as is_mounted_writable,
+    is_windows,
+    volume_stats,
+)
 
 
 def free_gib(mount: str | None = None) -> float:
     return volume_stats(mount or internal_volume_mount())["free_gib"]
-
-
-def is_mounted_writable(path: str) -> bool:
-    """Check that an external volume path is actually mounted and writable."""
-    # Allow test suites to simulate a mounted directory without requiring root mount privileges
-    simulated = os.environ.get("AGENT_DISK_GUARD_SIMULATED_MOUNT")
-    if simulated and os.path.realpath(path) == os.path.realpath(simulated):
-        return os.path.isdir(path) and os.access(path, os.W_OK)
-    return os.path.ismount(path) and os.access(path, os.W_OK)
 
 
 def is_under(path: str, parent: str) -> bool:
@@ -103,14 +91,32 @@ def verified_copy_file(src: str | Path, dst: str | Path) -> str:
 
 
 def collect_live_state() -> tuple[set[str], list[str]]:
-    """Collect open file paths (fast PID-filtered lsof -n -P) and active build cmdlines.
+    """Collect open file paths and active build cmdlines across macOS, Linux, and Windows.
 
-    Avoids full-OS `lsof -Fn`, which frequently stalls on macOS resolving sockets/DNS.
+    On macOS/Linux: uses fast PID-filtered `lsof -n -P` (with `/proc` fallback on Linux).
+    On Windows: inspects running process cmdlines via PowerShell (and relies on OS file locks + mtime).
     """
     open_paths: set[str] = set()
     active_build_cmds: list[str] = []
     relevant_pids: list[str] = []
     self_pid = str(os.getpid())
+
+    if is_windows():
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if shell:
+            try:
+                out = subprocess.check_output(
+                    [shell, "-NoProfile", "-NonInteractive", "-Command",
+                     "Get-CimInstance Win32_Process | Select-Object -ExpandProperty CommandLine"],
+                    stderr=subprocess.DEVNULL, text=True, timeout=10,
+                )
+                for line in out.splitlines():
+                    low = line.lower()
+                    if any(k in low for k in ACTIVE_BUILD_KEYWORDS) and "agent-disk-guard" not in low:
+                        active_build_cmds.append(line.strip())
+            except Exception:
+                pass
+        return open_paths, active_build_cmds
 
     try:
         ps_out = subprocess.check_output(
@@ -134,26 +140,11 @@ def collect_live_state() -> tuple[set[str], list[str]]:
     except Exception:
         pass
 
-    # 1. All live process working directories
-    try:
-        out = subprocess.check_output(
-            ["lsof", "-n", "-P", "-a", "-d", "cwd", "-Fn"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=15,
-        )
-        for line in out.splitlines():
-            if line.startswith("n/"):
-                open_paths.add(line[1:])
-    except Exception:
-        pass
-
-    # 2. Open files of agent, build, simulator, and browser processes (50 PIDs/batch)
-    for i in range(0, len(relevant_pids), 50):
-        chunk = ",".join(relevant_pids[i : i + 50])
+    if shutil.which("lsof"):
+        # 1. All live process working directories
         try:
             out = subprocess.check_output(
-                ["lsof", "-n", "-P", "-a", "-p", chunk, "-Fn"],
+                ["lsof", "-n", "-P", "-a", "-d", "cwd", "-Fn"],
                 stderr=subprocess.DEVNULL,
                 text=True,
                 timeout=15,
@@ -163,6 +154,40 @@ def collect_live_state() -> tuple[set[str], list[str]]:
                     open_paths.add(line[1:])
         except Exception:
             pass
+
+        # 2. Open files of agent, build, simulator, and browser processes (50 PIDs/batch)
+        for i in range(0, len(relevant_pids), 50):
+            chunk = ",".join(relevant_pids[i : i + 50])
+            try:
+                out = subprocess.check_output(
+                    ["lsof", "-n", "-P", "-a", "-p", chunk, "-Fn"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=15,
+                )
+                for line in out.splitlines():
+                    if line.startswith("n/"):
+                        open_paths.add(line[1:])
+            except Exception:
+                pass
+    elif is_linux() and os.path.isdir("/proc"):
+        # Fallback on Linux without lsof installed: read /proc/<pid>/cwd and /proc/<pid>/fd/*
+        for pid in relevant_pids:
+            try:
+                open_paths.add(os.readlink(f"/proc/{pid}/cwd"))
+            except OSError:
+                pass
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                for fd in os.listdir(fd_dir):
+                    try:
+                        target = os.readlink(os.path.join(fd_dir, fd))
+                        if target.startswith("/"):
+                            open_paths.add(target)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
 
     return open_paths, active_build_cmds
 
@@ -210,13 +235,32 @@ def newest_mtime(path: str, max_children: int = 200) -> float:
 
 
 def dir_kb(path: str, timeout: int = 45) -> int:
-    try:
-        out = subprocess.check_output(
-            ["du", "-sk", path],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=timeout,
-        )
-        return int(out.split()[0])
-    except Exception:
-        return 0
+    if not is_windows() and shutil.which("du"):
+        try:
+            out = subprocess.check_output(
+                ["du", "-sk", path],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=timeout,
+            )
+            return int(out.split()[0])
+        except Exception:
+            pass
+    # Cross-platform pure-Python fallback (Windows or missing du)
+    total = 0
+    if os.path.isfile(path):
+        try:
+            return (os.lstat(path).st_size + 1023) // 1024
+        except OSError:
+            return 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        for fn in files:
+            p = os.path.join(root, fn)
+            if os.path.islink(p):
+                continue
+            try:
+                total += os.lstat(p).st_size
+            except OSError:
+                pass
+    return (total + 1023) // 1024

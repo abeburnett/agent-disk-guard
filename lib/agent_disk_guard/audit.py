@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from .config import detect_external_drives
+from .platform_os import (
+    agent_tmp_roots,
+    chrome_headless_roots,
+    is_macos,
+    os_name,
+    playwright_cache_roots,
+)
 from .safety import dir_kb, internal_volume_mount, volume_stats
 
 
@@ -91,29 +98,24 @@ def run_audit(cfg: dict[str, Any], as_json: bool = False, home: str | None = Non
     if os.path.isdir(claude_sim_builds):
         dd_paths.append(claude_sim_builds)
 
-    # 2. Agent /tmp scratchpad caches
-    claude_tmp = f"/private/tmp/claude-{os.getuid()}"
+    # 2. Agent temp scratchpad caches
+    tmp_roots = [p for p in agent_tmp_roots() if os.path.isdir(p)]
+    tmp_label = ", ".join(tmp_roots) if tmp_roots else "(none)"
 
     # 3. Orphaned headless browser profiles & Chrome code_sign_clone
-    chrome_headless = os.path.join(real_home, "Library", "Application Support", "Google", "Chrome-headless")
+    headless_dirs = [p for p in chrome_headless_roots(real_home) if os.path.isdir(p)]
     chrome_headless_count = 0
-    if os.path.isdir(chrome_headless):
+    for ch in headless_dirs:
         try:
-            chrome_headless_count = sum(
-                1 for e in os.scandir(chrome_headless) if e.name.startswith("scoped_dir")
-            )
+            chrome_headless_count += sum(1 for e in os.scandir(ch) if e.name.startswith("scoped_dir"))
         except OSError:
             pass
-    clone_dirs = glob.glob("/private/var/folders/*/*/X/com.google.Chrome.code_sign_clone/code_sign_clone.*")
-    browser_paths = [
-        p
-        for p in (
-            chrome_headless,
-            os.path.join(real_home, "Library", "Caches", "ms-playwright"),
-            os.path.join(real_home, "Library", "Caches", "ms-playwright-mcp"),
-        )
-        if os.path.isdir(p)
-    ]
+    clone_dirs = (
+        glob.glob("/private/var/folders/*/*/X/com.google.Chrome.code_sign_clone/code_sign_clone.*")
+        if is_macos()
+        else []
+    )
+    browser_paths = headless_dirs + [p for p in playwright_cache_roots(real_home) if os.path.isdir(p)]
 
     # 4. iOS Simulators & testmanagerd/Attachments
     sim_paths = [
@@ -152,7 +154,7 @@ def run_audit(cfg: dict[str, Any], as_json: bool = False, home: str | None = Non
     # Measure all 6 categories + worktree counts concurrently for a fast audit
     with ThreadPoolExecutor(max_workers=7) as pool:
         f_dd = pool.submit(_sum_paths_kb, dd_paths)
-        f_tmp = pool.submit(lambda: dir_kb(claude_tmp, timeout=20) if os.path.isdir(claude_tmp) else 0)
+        f_tmp = pool.submit(_sum_paths_kb, tmp_roots)
         f_browser = pool.submit(_sum_paths_kb, browser_paths)
         f_sim = pool.submit(_sum_paths_kb, sim_paths)
         f_logs = pool.submit(_sum_paths_kb, log_paths)
@@ -172,17 +174,17 @@ def run_audit(cfg: dict[str, Any], as_json: bool = False, home: str | None = Non
     categories = [
         {
             "key": "derived_data",
-            "label": "Xcode DerivedData (global + worktrees)",
+            "label": "Xcode / Build DerivedData",
             "gib": round(dd_kb / 1048576, 2),
             "reclaimable": True,
             "note": f"{len(dd_paths)} location(s) scanned",
         },
         {
             "key": "agent_tmp",
-            "label": "Claude/Agent /tmp scratchpad caches",
+            "label": "Claude/Agent temp scratchpad caches",
             "gib": round(tmp_kb / 1048576, 2),
             "reclaimable": True,
-            "note": claude_tmp,
+            "note": tmp_label,
         },
         {
             "key": "headless_chrome",
@@ -215,6 +217,7 @@ def run_audit(cfg: dict[str, Any], as_json: bool = False, home: str | None = Non
     ]
 
     report = {
+        "platform": os_name(),
         "mode": cfg.get("mode", "single-drive"),
         "internal_volume": {
             "mount": mount,
