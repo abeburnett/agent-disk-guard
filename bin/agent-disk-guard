@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Entrypoint wrapper for agent-disk-guard CLI."""
+import os
+import sys
+from pathlib import Path
+
+BIN_PATH = Path(__file__).resolve()
+LIB_DIR = BIN_PATH.parent.parent / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+from agent_disk_guard.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main(bin_path=BIN_PATH))

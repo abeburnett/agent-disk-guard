@@ -1,0 +1,21 @@
+{
+  "name": "agent-disk-guard",
+  "version": "0.1.0",
+  "description": "Live-safe macOS storage guardrails, worktree CoW enforcement, build cache routing, and capture retention for parallel AI coding agents.",
+  "author": {
+    "name": "Abe Burnett"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/abeburnett/agent-disk-guard",
+  "keywords": [
+    "macos",
+    "disk-space",
+    "claude-code",
+    "codex",
+    "git-twig",
+    "xcode",
+    "simlock",
+    "worktrees",
+    "apfs"
+  ]
+}
