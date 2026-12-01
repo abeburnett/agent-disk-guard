@@ -41,8 +41,9 @@ def discover_workspace_roots(home: Path | None = None) -> list[str]:
         candidate = base / rel
         if candidate.is_dir():
             real = os.path.realpath(candidate)
-            if real not in seen:
-                seen.add(real)
+            key = real.casefold()
+            if key not in seen:
+                seen.add(key)
                 roots.append(real)
     return roots
 
