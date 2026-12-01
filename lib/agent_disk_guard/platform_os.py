@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import glob
 import os
+import plistlib
 import shutil
 import string
 import subprocess
@@ -246,7 +247,7 @@ def _detect_windows_drives() -> list[dict[str, Any]]:
         if stats["total_gib"] < 16.0:
             continue
         found.append({
-            "path": root.rstrip("\\"),
+            "path": root,
             "name": drive,
             "total_gib": round(stats["total_gib"], 1),
             "free_gib": round(stats["free_gib"], 1),
@@ -256,17 +257,47 @@ def _detect_windows_drives() -> list[dict[str, Any]]:
 
 
 def is_volume_mounted_writable(path: str) -> bool:
-    simulated = os.environ.get("AGENT_DISK_GUARD_SIMULATED_MOUNT")
-    if simulated and os.path.realpath(path) == os.path.realpath(simulated):
-        return os.path.isdir(path) and os.access(path, os.W_OK)
     if is_windows():
         check = path if path.endswith("\\") else path + "\\"
         return os.path.isdir(check) and os.access(check, os.W_OK)
     return os.path.ismount(path) and os.access(path, os.W_OK)
 
 
+def _systemd_quote(arg: str) -> str:
+    """Quote a single ExecStart argument per systemd.service(5) rules."""
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def render_launchagent_plist(bin_path: Path, log_path: Path, label: str = "com.agent-disk-guard.janitor") -> bytes:
+    """Serialize macOS LaunchAgent plist via stdlib plistlib (XML-safe for all paths)."""
+    data = {
+        "Label": label,
+        "ProgramArguments": [str(bin_path), "janitor"],
+        "StartCalendarInterval": {"Hour": 4, "Minute": 15},
+        "LowPriorityIO": True,
+        "Nice": 10,
+        "ProcessType": "Background",
+        "StandardOutPath": str(log_path),
+        "StandardErrorPath": str(log_path),
+    }
+    return plistlib.dumps(data, fmt=plistlib.FMT_XML)
+
+
+def render_systemd_service(python_exe: str, bin_path: Path) -> str:
+    exec_start = " ".join(
+        _systemd_quote(a) for a in (python_exe, str(bin_path), "janitor")
+    )
+    return (
+        "[Unit]\nDescription=agent-disk-guard daily live-safe storage janitor\n\n"
+        "[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\n"
+        f"ExecStart={exec_start}\n"
+    )
+
+
 def install_daily_scheduler(bin_path: Path, label: str = "com.agent-disk-guard.janitor") -> str:
-    """Install a low-priority daily 04:15 janitor schedule for macOS, Linux, or Windows."""
+    """Install a low-priority daily 04:15 janitor schedule for macOS, Linux, or Windows.
+    Raises RuntimeError if OS scheduler registration fails."""
     if is_macos():
         agents_dir = Path.home() / "Library" / "LaunchAgents"
         logs_dir = Path.home() / "Library" / "Logs"
@@ -274,41 +305,15 @@ def install_daily_scheduler(bin_path: Path, label: str = "com.agent-disk-guard.j
         logs_dir.mkdir(parents=True, exist_ok=True)
         plist_path = agents_dir / f"{label}.plist"
         log_path = logs_dir / "agent-disk-guard-janitor.log"
-        plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{bin_path}</string>
-    <string>janitor</string>
-  </array>
-  <key>StartCalendarInterval</key>
-  <dict>
-    <key>Hour</key>
-    <integer>4</integer>
-    <key>Minute</key>
-    <integer>15</integer>
-  </dict>
-  <key>LowPriorityIO</key>
-  <true/>
-  <key>Nice</key>
-  <integer>10</integer>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>StandardOutPath</key>
-  <string>{log_path}</string>
-  <key>StandardErrorPath</key>
-  <string>{log_path}</string>
-</dict>
-</plist>
-"""
-        plist_path.write_text(plist_xml, encoding="utf-8")
+        plist_path.write_bytes(render_launchagent_plist(bin_path, log_path, label=label))
         uid = os.getuid()
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], stderr=subprocess.DEVNULL, check=False)
-        subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=False)
+        res = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"launchctl bootstrap failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
         return f"macOS LaunchAgent at {plist_path}"
 
     if is_linux():
@@ -316,12 +321,7 @@ def install_daily_scheduler(bin_path: Path, label: str = "com.agent-disk-guard.j
         systemd_dir.mkdir(parents=True, exist_ok=True)
         service = systemd_dir / "agent-disk-guard-janitor.service"
         timer = systemd_dir / "agent-disk-guard-janitor.timer"
-        service.write_text(
-            f"[Unit]\nDescription=agent-disk-guard daily live-safe storage janitor\n\n"
-            f"[Service]\nType=oneshot\nNice=10\nIOSchedulingClass=idle\n"
-            f"ExecStart={sys.executable} {bin_path} janitor\n",
-            encoding="utf-8",
-        )
+        service.write_text(render_systemd_service(sys.executable, bin_path), encoding="utf-8")
         timer.write_text(
             "[Unit]\nDescription=Run agent-disk-guard janitor daily at 04:15\n\n"
             "[Timer]\nOnCalendar=*-*-* 04:15:00\nPersistent=true\n\n"
@@ -329,19 +329,27 @@ def install_daily_scheduler(bin_path: Path, label: str = "com.agent-disk-guard.j
             encoding="utf-8",
         )
         if shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-            subprocess.run(["systemctl", "--user", "enable", "--now", "agent-disk-guard-janitor.timer"], check=False)
+            r1 = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True, check=False)
+            r2 = subprocess.run(
+                ["systemctl", "--user", "enable", "--now", "agent-disk-guard-janitor.timer"],
+                capture_output=True, text=True, check=False,
+            )
+            if r1.returncode != 0 or r2.returncode != 0:
+                err = (r2.stderr or r1.stderr or r2.stdout or r1.stdout).strip()
+                raise RuntimeError(f"systemctl enable failed: {err}")
         return f"Linux systemd user timer at {timer}"
 
     if is_windows():
         cmd = f'"{sys.executable}" "{bin_path}" janitor'
-        subprocess.run(
+        res = subprocess.run(
             ["schtasks", "/Create", "/TN", "AgentDiskGuardJanitor", "/SC", "DAILY", "/ST", "04:15", "/TR", cmd, "/F"],
-            check=False,
+            capture_output=True, text=True, check=False,
         )
+        if res.returncode != 0:
+            raise RuntimeError(f"schtasks /Create failed ({res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
         return "Windows Task Scheduler job 'AgentDiskGuardJanitor' (daily 04:15)"
 
-    return "unsupported platform"
+    raise RuntimeError("unsupported platform")
 
 
 def scheduler_status(label: str = "com.agent-disk-guard.janitor") -> str:

@@ -56,13 +56,17 @@ def run_janitor(cfg: dict[str, Any], dry_run: bool = False) -> int:
     before = free_gib(mount)
     _log(f"agent-disk-guard janitor start (mode={cfg.get('mode')}, internal free={before:.2f} GiB)")
 
+    had_failure = False
+
     # 1. Reclaim stale rebuildable caches (>48h by default)
     res = run_reclaim(cfg, janitor=True, dry_run=dry_run, quiet=True)
     _log(
         f"reclaim: deleted={res['deleted_count']} "
         f"(chrome_clones={res['chrome_clone_count']}, chrome_headless={res['chrome_headless_count']}), "
-        f"held={res['held_count']}, non_chrome_gb={res['deleted_kb']/1048576:.2f}"
+        f"held={res['held_count']}, errors={res['errors']}, non_chrome_gb={res['deleted_kb']/1048576:.2f}"
     )
+    if res["errors"] > 0 or not res.get("scan_complete", True):
+        had_failure = True
 
     # 2. Enforce capture & .xcresult retention bounds
     cap_cfg = cfg.get("captures", {})
@@ -76,11 +80,13 @@ def run_janitor(cfg: dict[str, Any], dry_run: bool = False) -> int:
             dry_run=dry_run,
             quiet=True,
         )
-        if cap_res["pruned"]:
+        if cap_res["pruned"] or cap_res.get("errors"):
             _log(
                 f"captures: pruned={cap_res['pruned']} ({cap_res['reclaimed_kb']/1048576:.2f} GiB), "
-                f"kept={cap_res['kept']}, held={cap_res['held']}"
+                f"kept={cap_res['kept']}, held={cap_res['held']}, errors={cap_res.get('errors', 0)}"
             )
+        if cap_res.get("errors", 0) > 0:
+            had_failure = True
 
     # 3. Archive >30d agent logs (Dual-Drive) or compress if opted in (Single-Drive)
     ext = cfg.get("external_drive")
@@ -88,8 +94,13 @@ def run_janitor(cfg: dict[str, Any], dry_run: bool = False) -> int:
         _log(f"external drive {ext} unmounted; skipped log archiving & Simlock cutover")
     else:
         arch_res = run_archive_logs(cfg, dry_run=dry_run, quiet=True)
-        if arch_res["files"]:
-            _log(f"archives ({arch_res['mode']}): {arch_res['files']} file(s), {arch_res['bytes']/1048576:.1f} MiB")
+        if arch_res["files"] or arch_res.get("errors"):
+            _log(
+                f"archives ({arch_res['mode']}): {arch_res['files']} file(s), "
+                f"{arch_res['bytes']/1048576:.1f} MiB, errors={arch_res.get('errors', 0)}"
+            )
+        if arch_res.get("errors", 0) > 0:
+            had_failure = True
 
     # 4. Prune dead git worktree registrations (metadata only)
     if not dry_run:
@@ -102,7 +113,10 @@ def run_janitor(cfg: dict[str, Any], dry_run: bool = False) -> int:
         rc = run_simlock_cutover(cfg, wait=False)
         if rc == 10:
             _log("simlock-cutover deferred: active leases present")
+        elif rc != 0:
+            _log(f"simlock-cutover failed with exit code {rc}")
+            had_failure = True
 
     after = free_gib(mount)
-    _log(f"agent-disk-guard janitor done (internal free={after:.2f} GiB, delta={after - before:+.2f} GiB)")
-    return 0
+    _log(f"agent-disk-guard janitor done (internal free={after:.2f} GiB, delta={after - before:+.2f} GiB, ok={not had_failure})")
+    return 1 if had_failure else 0

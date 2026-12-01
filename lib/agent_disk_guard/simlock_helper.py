@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .safety import is_mounted_writable
+from .safety import is_mounted_writable, is_under
 
 
 def simlock_installed() -> bool:
@@ -22,18 +22,44 @@ def simlock_home(home: str | None = None) -> Path:
 
 
 def active_leases(home: str | None = None) -> list[tuple[str, str, str]]:
+    """Query Simlock's state.db for active leases.
+
+    Raises RuntimeError if state.db is missing, unreadable, or corrupt so callers
+    never mistake a broken/missing DB for 0 active leases.
+    """
     db = simlock_home(home) / "state.db"
     if not db.is_file():
-        return []
-    conn = sqlite3.connect(str(db))
+        raise RuntimeError(f"Simlock lease database not found: {db}")
     try:
-        rows = conn.execute(
-            "SELECT id, holder, expires_at FROM leases "
-            "WHERE released_at IS NULL AND expires_at > datetime('now')"
-        ).fetchall()
-        return [(str(r[0]), str(r[1]), str(r[2])) for r in rows]
-    except sqlite3.Error:
-        return []
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as e:
+        raise RuntimeError(f"Unable to open Simlock lease database {db}: {e}") from e
+    try:
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(leases)").fetchall()
+        }
+        if not cols:
+            raise RuntimeError(f"Simlock lease table missing in {db}")
+        if "ttl_deadline" in cols:
+            req_col = "requester_id" if "requester_id" in cols else "id"
+            rows = conn.execute(
+                f"SELECT id, {req_col}, datetime(ttl_deadline/1000,'unixepoch','localtime') "
+                "FROM leases WHERE ttl_deadline > (CAST(strftime('%s','now') AS INTEGER) * 1000)"
+            ).fetchall()
+            return [(str(r[0]), str(r[1]), str(r[2])) for r in rows]
+        if "released_at" in cols and "expires_at" in cols:
+            holder_col = "holder" if "holder" in cols else "id"
+            rows = conn.execute(
+                f"SELECT id, {holder_col}, expires_at FROM leases "
+                "WHERE released_at IS NULL AND expires_at > datetime('now')"
+            ).fetchall()
+            return [(str(r[0]), str(r[1]), str(r[2])) for r in rows]
+        # Fallback: treat every row in leases as active fail-closed
+        rows = conn.execute("SELECT id FROM leases").fetchall()
+        return [(str(r[0]), "unknown", "unknown") for r in rows]
+    except sqlite3.Error as e:
+        raise RuntimeError(f"Simlock lease query failed on {db}: {e}") from e
     finally:
         conn.close()
 
@@ -77,12 +103,15 @@ def run_simlock_cutover(
     cfg: dict[str, Any],
     wait: bool = False,
     poll_secs: int = 30,
+    dry_run: bool = False,
     home: str | None = None,
 ) -> int:
-    """Safely restart simlockd onto external deviceRoot once active leases hit 0.
+    """Safely switch simlockd to an external deviceRoot once active leases hit 0,
+    reclaiming the old internal simulator set ONLY after restart on the new root is verified.
 
     Returns:
-      0  cutover completed (or already complete / simlock not installed)
+      0  cutover completed (or already complete / simlock not installed / dry-run preview)
+      1  daemon stop/start/verification or state.db failure
       2  configured external drive not mounted/writable
       10 deferred cleanly because active Simlock leases are currently held
     """
@@ -97,12 +126,19 @@ def run_simlock_cutover(
 
     try:
         scfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        if not isinstance(scfg, dict):
+            print(f"simlock-cutover: malformed Simlock config in {cfg_file}")
+            return 1
         new_root = scfg.get("drivers", {}).get("ios", {}).get("deviceRoot", "")
-    except (OSError, json.JSONDecodeError):
-        return 0
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"simlock-cutover: unable to read {cfg_file}: {e}")
+        return 1
 
     ext = cfg.get("external_drive")
-    if not new_root or not ext or not new_root.startswith(ext):
+    if not new_root or not ext or not (
+        os.path.normpath(new_root) == os.path.normpath(ext)
+        or is_under(os.path.normpath(new_root), os.path.normpath(ext))
+    ):
         print("simlock-cutover: Simlock deviceRoot is not configured for an external drive; nothing to cut over.")
         return 0
 
@@ -110,31 +146,77 @@ def run_simlock_cutover(
         print(f"simlock-cutover: REFUSED — external drive {ext} is not mounted/writable.")
         return 2
 
-    if not old_root.is_dir():
+    if not old_root.is_dir() or old_root.is_symlink():
         print(f"simlock-cutover: already cut over (old {old_root} absent; root={new_root}).")
         return 0
 
     while True:
-        leases = active_leases(home)
+        try:
+            leases = active_leases(home)
+        except RuntimeError as e:
+            print(f"simlock-cutover: ABORTED — {e}")
+            return 1
         if not leases:
             break
         print(f"simlock-cutover: {len(leases)} active lease(s): {leases}")
-        if not wait:
+        if not wait or dry_run:
             print("Cutover deferred cleanly (no active session disrupted). Re-run when leases reach 0.")
             return 10
         print(f"Waiting {poll_secs}s for active leases to finish...")
         time.sleep(poll_secs)
 
+    if dry_run:
+        print(
+            f"[DRY-RUN] 0 active leases: would stop simlockd, stage {old_root}, "
+            f"start simlockd on {new_root}, verify config, then remove staged old root."
+        )
+        return 0
+
     os.makedirs(new_root, exist_ok=True)
     print("simlock-cutover: 0 active leases. Stopping simlockd...")
-    subprocess.run(["simlock", "daemon", "stop"], check=False)
+    stop_res = subprocess.run(["simlock", "daemon", "stop"], capture_output=True, text=True)
+    if stop_res.returncode != 0:
+        print(f"simlock-cutover: ABORTED — `simlock daemon stop` failed ({stop_res.returncode}): {stop_res.stderr.strip() or stop_res.stdout.strip()}")
+        return 1
     time.sleep(2)
-    print(f"simlock-cutover: removing old internal simulator root {old_root}...")
-    shutil.rmtree(old_root)
+
+    # Re-verify zero leases AFTER daemon stop before touching the old device root
+    try:
+        post_leases = active_leases(home)
+    except RuntimeError as e:
+        print(f"simlock-cutover: ABORTED after stop — {e}")
+        return 1
+    if post_leases:
+        print(f"simlock-cutover: ABORTED — lease acquired during stop: {post_leases}")
+        return 10
+
+    # Stage old_root aside rather than deleting before restart & verification succeed
+    staged_old = old_root.with_name(f"ios.cutover-old-{os.getpid()}")
+    if staged_old.exists():
+        print(f"simlock-cutover: ABORTED — stale staging dir exists: {staged_old}")
+        return 1
+    os.rename(old_root, staged_old)
+
     print(f"simlock-cutover: starting simlockd on {new_root}...")
-    res = subprocess.run(["simlock", "daemon", "start"], capture_output=True, text=True)
-    if res.returncode != 0:
-        print(f"simlock-cutover: failed to restart simlockd: {res.stderr.strip() or res.stdout.strip()}")
-        return res.returncode
+    start_res = subprocess.run(["simlock", "daemon", "start"], capture_output=True, text=True)
+    if start_res.returncode != 0:
+        print(f"simlock-cutover: failed to restart simlockd ({start_res.returncode}); restoring {old_root}")
+        os.rename(staged_old, old_root)
+        return start_res.returncode
+
+    verify_res = subprocess.run(
+        ["simlock", "config", "get", "drivers.ios.deviceRoot"],
+        capture_output=True, text=True,
+    )
+    reported = verify_res.stdout.strip().strip('"')
+    if verify_res.returncode != 0 or os.path.normpath(reported) != os.path.normpath(new_root):
+        print(
+            f"simlock-cutover: ABORTED — verification mismatch (rc={verify_res.returncode}, "
+            f"got={reported!r}, expected={new_root!r}); preserving staged old root at {staged_old}"
+        )
+        return 1
+
+    print(f"simlock-cutover: verified active root {reported}. Removing staged old root {staged_old}...")
+    shutil.rmtree(staged_old)
     print("simlock-cutover: complete.")
     return 0

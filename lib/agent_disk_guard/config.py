@@ -48,9 +48,22 @@ def discover_workspace_roots(home: Path | None = None) -> list[str]:
     return roots
 
 
+def normalize_mount_root(path: str | None) -> str | None:
+    """Normalize an external drive/volume path while preserving Windows drive roots like `D:\\`."""
+    if not path:
+        return None
+    stripped = path.rstrip("/\\")
+    if not stripped:
+        return "/"
+    # Preserve Windows drive root (`D:` -> `D:\`) so os.path.join(ext, "BuildCache") is absolute, never `D:BuildCache`
+    if len(stripped) == 2 and stripped[0].isalpha() and stripped[1] == ":":
+        return stripped + "\\"
+    return stripped
+
+
 def default_config(external_drive: str | None = None, home: Path | None = None) -> dict[str, Any]:
     base = home or Path.home()
-    ext = external_drive.rstrip("/\\") if external_drive else None
+    ext = normalize_mount_root(external_drive)
     mode = "dual-drive" if ext else "single-drive"
     local_cache_base = str(default_local_cache_base(base))
     return {
@@ -106,15 +119,15 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
             pass
     # Environment overrides for CI, testing, and temporary overrides
     if os.environ.get("AGENT_EXTERNAL_DRIVE"):
-        ext = os.environ["AGENT_EXTERNAL_DRIVE"].rstrip("/")
+        ext = normalize_mount_root(os.environ["AGENT_EXTERNAL_DRIVE"])
         base["external_drive"] = ext
         base["mode"] = "dual-drive"
         if not os.environ.get("AGENT_BUILD_CACHE_ROOT"):
-            base["build_cache_root"] = f"{ext}/BuildCache"
+            base["build_cache_root"] = os.path.join(ext, "BuildCache")
         if not os.environ.get("AGENT_RUNS_ROOT"):
-            base["runs_root"] = f"{ext}/Runs"
-        base["archive_root"] = f"{ext}/AgentArchives"
-        base["simlock_device_root"] = f"{ext}/Simlock/devices/ios"
+            base["runs_root"] = os.path.join(ext, "Runs")
+        base["archive_root"] = os.path.join(ext, "AgentArchives")
+        base["simlock_device_root"] = os.path.join(ext, "Simlock", "devices", "ios")
     if os.environ.get("AGENT_BUILD_CACHE_ROOT"):
         base["build_cache_root"] = os.environ["AGENT_BUILD_CACHE_ROOT"]
     if os.environ.get("AGENT_RUNS_ROOT"):

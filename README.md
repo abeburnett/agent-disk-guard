@@ -26,7 +26,7 @@ In real-world multi-agent macOS development, disk exhaustion rarely comes from o
 
 | Multiplier | What silently piles up | How `agent-disk-guard` fixes it |
 | --- | --- | --- |
-| **1. Per-worktree build caches** | Every worktree compiles its own 2–5 GiB `DerivedData` + re-clones Swift packages, or spawns hundreds of random-hash folders in `~/Library/Developer/Xcode/DerivedData`. | Centralizes per-checkout `BuildCache` slots + shares one `-clonedSourcePackagesDirPath` per repo via `cache-path`; auto-prunes slots on `WorktreeRemove`. |
+| **1. Per-worktree build caches** | Every worktree compiles its own 2–5 GiB `DerivedData` + re-clones Swift packages, or spawns hundreds of random-hash folders in `~/Library/Developer/Xcode/DerivedData`. | Centralizes per-checkout `BuildCache` slots + shares one `-clonedSourcePackagesDirPath` per repo via `cache-path`; includes `hooks/worktree-cache-cleanup.py` for custom `WorktreeRemove` pipelines plus 48h janitor pruning. |
 | **2. Non-CoW git worktrees** | Raw `git worktree add` duplicates working trees across every agent thread. | Claude Code `PreToolUse` hook redirects raw `git worktree add` to [`git-twig`](https://github.com/leostera/git-twig) APFS copy-on-write (`clonefile`). |
 | **3. Orphaned headless browsers & `/tmp` scratchpads** | Playwright/headless Chrome leaves thousands of `~/Library/Application Support/Google/Chrome-headless/scoped_dir*` folders (we found **3,194 dirs / 8.9 GiB** on one Mac), Chrome `code_sign_clone` dirs, and Claude `/private/tmp/claude-<uid>` build scratchpads. | Allowlisted `reclaim` sweeps all verified rebuildable caches with live `lsof` + active-build + mtime guards while keeping `rm -rf` denied. |
 | **4. Unbounded captures & `.xcresult` runs** | Visual-proof screenshots, surveys, and `.xcresult` bundles accumulate forever — or get committed to git and multiplied by every worktree. | `prune-captures` enforces `--keep-last N`, `--max-age-days D`, and `--max-gb G`; `templates/pre-commit-size-guard.sh` blocks multi-MB commits. |
@@ -60,7 +60,7 @@ Preview what can be safely reclaimed *while your agents are still running*:
 | --- | --- | --- |
 | **BuildCache & shared SPM** | `~/Library/Caches/agent-disk-guard/BuildCache` + shared `SourcePackages/<repo>` + 48h janitor TTL | `<EXT>/BuildCache` + shared `SourcePackages/<repo>` + **fail-fast exit `2`** if unplugged |
 | **Captures & `.xcresult`** | Bounded locally (`--keep-last 3 --max-age-days 14 --max-gb 10`) | Stored under `<EXT>/Runs` with the same retention bounds (or SHA-256 archive before prune) |
-| **iOS Simulators (`simlock`)** | Tight idle shutdown (10m) & delete TTL (48h) | Entire `deviceRoot` moved to `<EXT>/Simlock/devices/ios` via zero-lease deferred cutover |
+| **iOS Simulators (`simlock`)** | Tight idle shutdown (10m) & delete TTL (48h) | Switches `deviceRoot` to `<EXT>/Simlock/devices/ios` via zero-lease deferred cutover (reclaims old internal root only after verified restart) |
 | **>30d Agent logs** | Never deleted silently; opt-in lossless `.jsonl.gz` compression (`archive-logs --compress`) | Moved to `<EXT>/AgentArchives/` with SHA-256 verification (Claude `memory/` preserved) |
 
 ---
@@ -81,8 +81,8 @@ agent-disk-guard doctor
 
 ### 2. Wire into Claude Code, Codex, Cursor, or Gemini
 
-- **Claude Code Plugin (includes Skill + `PreToolUse` + `WorktreeRemove` + `SessionStart` hooks):**
-  Install from this repo directory or via your Claude Code plugin config pointing at `.claude-plugin/plugin.json`.
+- **Claude Code Plugin (includes Skill + `PreToolUse` Bash guard + `SessionStart` disk headroom check):**
+  Install from this repo directory or via your Claude Code plugin config pointing at `.claude-plugin/plugin.json`. If you also use a custom `WorktreeCreate`/`WorktreeRemove` hook, call `hooks/worktree-cache-cleanup.py` after confirmed worktree deletion to prune the matching `BuildCache` slot immediately.
 - **Universal Agent Skill (Codex, Gemini, Cursor, Claude Code, SkillCanary):**
   Install `skills/agent-disk-guard` (vettable with `canary add` / `canary check`).
 - **Cross-agent policy snippet:**

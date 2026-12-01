@@ -1,17 +1,29 @@
 """Age-gated archiving (Dual-Drive) or lossless gzip compression (Single-Drive) for agent logs.
 
-Never touches open files in lsof, never deletes Claude `memory/` directories, and
-verifies SHA-256 checksums before unlinking any original file.
+Safety guarantees:
+  - Fails closed if live process inspection is incomplete.
+  - Preserves excluded trees (e.g. Claude `memory/`) during both archiving and empty-dir cleanup.
+  - Never overwrites an existing differing archive on filename collision.
+  - Re-verifies (st_dev, st_ino, st_size, st_mtime_ns) and targeted open-handle status after
+    SHA-256 verification and immediately before unlinking any original.
 """
 from __future__ import annotations
 
 import gzip
+import hashlib
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from .safety import collect_live_state, is_mounted_writable, sha256_file, verified_copy_file
+from .safety import (
+    is_mounted_writable,
+    path_has_open_handles,
+    sha256_file,
+    unpack_live_state,
+    verified_copy_file,
+)
 
 
 def default_log_sources(home: str | None = None) -> list[tuple[str, str, tuple[str, ...]]]:
@@ -23,6 +35,17 @@ def default_log_sources(home: str | None = None) -> list[tuple[str, str, tuple[s
     ]
 
 
+def _stat_sig(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _path_has_excluded_component(rel: str, exclude_names: tuple[str, ...]) -> bool:
+    if not exclude_names:
+        return False
+    parts = Path(rel).parts
+    return any(p in exclude_names for p in parts)
+
+
 def _archive_dir_to_external(
     src_root: str,
     dest_base: str,
@@ -30,12 +53,14 @@ def _archive_dir_to_external(
     exclude_names: tuple[str, ...],
     open_paths: set[str],
     dry_run: bool,
-) -> tuple[int, int]:
-    if not os.path.isdir(src_root):
-        return 0, 0
+    live_recheck: bool = True,
+) -> tuple[int, int, int]:
+    if not os.path.isdir(src_root) or os.path.islink(src_root):
+        return 0, 0, 0
     cutoff = time.time() - min_age_days * 86400
     moved_files = 0
     moved_bytes = 0
+    errors = 0
 
     for root, dirs, files in os.walk(src_root):
         dirs[:] = [
@@ -57,22 +82,41 @@ def _archive_dir_to_external(
                 continue
             rel = os.path.relpath(src, src_root)
             dst = os.path.join(dest_base, rel)
-            if not dry_run:
-                verified_copy_file(src, dst)
+            if dry_run:
+                moved_files += 1
+                moved_bytes += st.st_size
+                continue
+            try:
+                before_sig = _stat_sig(st)
+                verified_copy_file(src, dst, allow_existing_identical=True)
+                # Re-verify source did not change or reopen during copy before unlinking
+                after_st = os.lstat(src)
+                if _stat_sig(after_st) != before_sig:
+                    errors += 1
+                    continue
+                if live_recheck:
+                    is_open, ok = path_has_open_handles(src)
+                    if not ok or is_open:
+                        continue
                 os.unlink(src)
-            moved_files += 1
-            moved_bytes += st.st_size
+                moved_files += 1
+                moved_bytes += st.st_size
+            except (OSError, FileExistsError, RuntimeError):
+                errors += 1
 
     if not dry_run:
         for root, _, _ in os.walk(src_root, topdown=False):
             if root == src_root:
+                continue
+            rel = os.path.relpath(root, src_root)
+            if _path_has_excluded_component(rel, exclude_names):
                 continue
             try:
                 if not os.listdir(root):
                     os.rmdir(root)
             except OSError:
                 pass
-    return moved_files, moved_bytes
+    return moved_files, moved_bytes, errors
 
 
 def _compress_jsonl_in_place(
@@ -81,13 +125,15 @@ def _compress_jsonl_in_place(
     exclude_names: tuple[str, ...],
     open_paths: set[str],
     dry_run: bool,
-) -> tuple[int, int]:
+    live_recheck: bool = True,
+) -> tuple[int, int, int]:
     """Losslessly gzip closed >min_age_days .jsonl transcripts in place (Single-Drive mode)."""
-    if not os.path.isdir(src_root):
-        return 0, 0
+    if not os.path.isdir(src_root) or os.path.islink(src_root):
+        return 0, 0, 0
     cutoff = time.time() - min_age_days * 86400
     compressed_files = 0
     saved_bytes = 0
+    errors = 0
 
     for root, dirs, files in os.walk(src_root):
         dirs[:] = [
@@ -108,39 +154,67 @@ def _compress_jsonl_in_place(
             if os.path.realpath(src) in open_paths or src in open_paths:
                 continue
             dst = src + ".gz"
-            if os.path.exists(dst):
+            if os.path.lexists(dst):
                 continue
             if dry_run:
                 compressed_files += 1
-                saved_bytes += int(st.st_size * 0.75)  # conservative estimate for dry-run
+                saved_bytes += int(st.st_size * 0.75)
                 continue
-            orig_hash = sha256_file(src)
-            with open(src, "rb") as fin, gzip.open(dst, "wb", compresslevel=6) as fout:
-                while True:
-                    chunk = fin.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    fout.write(chunk)
-            # Verify round-trip decompressed hash before unlinking original
-            import hashlib
 
-            h = hashlib.sha256()
-            with gzip.open(dst, "rb") as fcheck:
-                while True:
-                    chunk = fcheck.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-            if h.hexdigest() != orig_hash:
-                os.unlink(dst)
-                raise RuntimeError(f"gzip integrity verification failed for {src}")
-            os.utime(dst, (st.st_atime, st.st_mtime))
-            dst_size = os.path.getsize(dst)
-            os.unlink(src)
-            compressed_files += 1
-            saved_bytes += max(0, st.st_size - dst_size)
+            before_sig = _stat_sig(st)
+            fd, tmp_name = tempfile.mkstemp(prefix=".adg-gz-", suffix=".gz.tmp", dir=root)
+            try:
+                os.close(fd)
+                orig_hash = sha256_file(src)
+                with open(src, "rb") as fin, gzip.open(tmp_name, "wb", compresslevel=6) as fout:
+                    while True:
+                        chunk = fin.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        fout.write(chunk)
+                # Verify round-trip decompressed hash
+                h = hashlib.sha256()
+                with gzip.open(tmp_name, "rb") as fcheck:
+                    while True:
+                        chunk = fcheck.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                if h.hexdigest() != orig_hash:
+                    raise RuntimeError(f"gzip integrity verification failed for {src}")
+                # Confirm source was not appended/reopened during compression
+                after_st = os.lstat(src)
+                if _stat_sig(after_st) != before_sig:
+                    os.unlink(tmp_name)
+                    errors += 1
+                    continue
+                if live_recheck:
+                    is_open, ok = path_has_open_handles(src)
+                    if not ok or is_open:
+                        os.unlink(tmp_name)
+                        continue
+                os.utime(tmp_name, (st.st_atime, st.st_mtime))
+                if os.path.lexists(dst):
+                    os.unlink(tmp_name)
+                    errors += 1
+                    continue
+                try:
+                    os.link(tmp_name, dst)
+                    os.unlink(tmp_name)
+                except OSError:
+                    os.replace(tmp_name, dst)
+                dst_size = os.path.getsize(dst)
+                os.unlink(src)
+                compressed_files += 1
+                saved_bytes += max(0, st.st_size - dst_size)
+            except (OSError, RuntimeError):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                errors += 1
 
-    return compressed_files, saved_bytes
+    return compressed_files, saved_bytes, errors
 
 
 def run_archive_logs(
@@ -149,13 +223,18 @@ def run_archive_logs(
     compress_single_drive: bool = False,
     dry_run: bool = False,
     home: str | None = None,
-    live_state: tuple[set[str], list[str]] | None = None,
+    live_state: tuple[set[str], list[str]] | tuple[set[str], list[str], bool] | None = None,
     quiet: bool = False,
 ) -> dict[str, Any]:
     age_days = min_age_days if min_age_days is not None else int(cfg.get("archives", {}).get("min_age_days", 30))
-    open_paths, _ = live_state if live_state is not None else collect_live_state()
-    sources = default_log_sources(home)
+    open_paths, _, scan_ok = unpack_live_state(live_state)
+    live_recheck = live_state is None
+    if not scan_ok:
+        if not quiet:
+            print("archive-logs: live process inspection incomplete; holding all logs fail-closed.")
+        return {"mode": "held-incomplete-scan", "files": 0, "bytes": 0, "errors": 1}
 
+    sources = default_log_sources(home)
     ext = cfg.get("external_drive")
     archive_root = cfg.get("archive_root")
 
@@ -163,34 +242,41 @@ def run_archive_logs(
         if not is_mounted_writable(ext):
             if not quiet:
                 print(f"archive-logs: external drive {ext} is not mounted/writable; skipping.")
-            return {"mode": "dual-drive-skipped", "files": 0, "bytes": 0}
+            return {"mode": "dual-drive-skipped", "files": 0, "bytes": 0, "errors": 0}
         total_files = 0
         total_bytes = 0
+        total_errors = 0
         for src, sub, excl in sources:
-            n, b = _archive_dir_to_external(
-                src, os.path.join(archive_root, sub), age_days, excl, open_paths, dry_run
+            n, b, err = _archive_dir_to_external(
+                src, os.path.join(archive_root, sub), age_days, excl, open_paths, dry_run,
+                live_recheck=live_recheck,
             )
             total_files += n
             total_bytes += b
+            total_errors += err
             if n and not quiet:
                 verb = "WOULD ARCHIVE" if dry_run else "ARCHIVED"
                 print(f"  [{verb}] {n} file(s) ({b/1048576:.1f} MiB) {src} -> {archive_root}/{sub}")
         if not quiet:
             print(f"archive-logs summary: {total_files} file(s), {total_bytes/(1024**3):.2f} GiB")
-        return {"mode": "dual-drive", "files": total_files, "bytes": total_bytes}
+        return {"mode": "dual-drive", "files": total_files, "bytes": total_bytes, "errors": total_errors}
 
     # Single-Drive mode: never delete transcripts silently; only gzip when opted in
     if compress_single_drive or cfg.get("archives", {}).get("single_drive_compress_jsonl", False):
         total_files = 0
         total_saved = 0
+        total_errors = 0
         for src, _, excl in sources:
-            n, saved = _compress_jsonl_in_place(src, age_days, excl, open_paths, dry_run)
+            n, saved, err = _compress_jsonl_in_place(
+                src, age_days, excl, open_paths, dry_run, live_recheck=live_recheck
+            )
             total_files += n
             total_saved += saved
+            total_errors += err
             if n and not quiet:
                 verb = "WOULD COMPRESS" if dry_run else "COMPRESSED"
                 print(f"  [{verb}] {n} .jsonl file(s) (~{saved/1048576:.1f} MiB saved) in {src}")
-        return {"mode": "single-drive-compress", "files": total_files, "bytes": total_saved}
+        return {"mode": "single-drive-compress", "files": total_files, "bytes": total_saved, "errors": total_errors}
 
     if not quiet:
         print(
@@ -198,4 +284,4 @@ def run_archive_logs(
             "Pass --compress to losslessly gzip closed >30d .jsonl logs in place, "
             "or attach an external SSD and run `agent-disk-guard setup`."
         )
-    return {"mode": "single-drive-noop", "files": 0, "bytes": 0}
+    return {"mode": "single-drive-noop", "files": 0, "bytes": 0, "errors": 0}

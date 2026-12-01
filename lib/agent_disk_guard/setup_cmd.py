@@ -108,8 +108,11 @@ def run_doctor(cfg: dict[str, Any]) -> int:
     print(f"Workspace roots:  {', '.join(cfg.get('workspace_roots', [])) or '(none detected)'}")
     print(f"git-twig:         {shutil.which('git-twig') or 'not installed (recommended: brew install leostera/git-twig/git-twig or scoop/npm)'}")
     if simlock_installed():
-        leases = active_leases()
-        print(f"simlock:          {shutil.which('simlock')} ({len(leases)} active lease(s))")
+        try:
+            leases = active_leases()
+            print(f"simlock:          {shutil.which('simlock')} ({len(leases)} active lease(s))")
+        except RuntimeError as e:
+            print(f"simlock:          {shutil.which('simlock')} (lease state unavailable: {e})")
     else:
         print("simlock:          not installed (optional, recommended for macOS/iOS simulator isolation)")
     print(f"Daily janitor:    {scheduler_status(LAUNCHAGENT_LABEL)}")
@@ -132,9 +135,13 @@ def run_setup(
     if single_drive:
         chosen_ext = None
     elif external_drive:
-        chosen_ext = external_drive.rstrip("/")
-        if not os.path.isdir(chosen_ext):
-            print(f"setup: external drive path does not exist: {chosen_ext}", file=sys.stderr)
+        from .config import normalize_mount_root
+        chosen_ext = normalize_mount_root(external_drive)
+        if not chosen_ext or not is_mounted_writable(chosen_ext):
+            print(
+                f"setup: REFUSED — external drive path is not a mounted writable volume: {external_drive}",
+                file=sys.stderr,
+            )
             return 2
     else:
         drives = detect_external_drives()
@@ -157,7 +164,7 @@ def run_setup(
     saved = save_config(cfg)
     print(f"Saved {cfg['mode']} config to {saved}")
 
-    if chosen_ext and is_mounted_writable(chosen_ext):
+    if chosen_ext:
         for sub in ("BuildCache", "Runs", "AgentArchives"):
             os.makedirs(os.path.join(chosen_ext, sub), exist_ok=True)
         print(f"Prepared external folders under {chosen_ext}/{{BuildCache,Runs,AgentArchives}}")
@@ -166,11 +173,17 @@ def run_setup(
         os.makedirs(cfg["runs_root"], exist_ok=True)
 
     if configure_simlock_flag and simlock_installed():
-        configure_simlock(cfg)
+        rc = configure_simlock(cfg)
+        if rc != 0:
+            return rc
 
     if install_janitor:
         cli_bin = bin_path or Path(sys.argv[0]).resolve()
-        sched = _install_launchagent(cli_bin)
+        try:
+            sched = _install_launchagent(cli_bin)
+        except (OSError, RuntimeError) as e:
+            print(f"setup: failed installing daily janitor: {e}", file=sys.stderr)
+            return 1
         print(f"Installed daily 04:15 background janitor: {sched}")
 
     print()

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Cross-platform WorktreeRemove hook: prune matching BuildCache slot for removed worktree."""
+"""Helper to prune the centralized BuildCache slot for a worktree AFTER its checkout
+has already been removed.
+
+Invoke this from your custom WorktreeRemove hook (only after confirmed worktree removal)
+or manually by piping `{"worktree_path": "/path/to/removed/worktree"}` on stdin.
+"""
 import json
 import os
 import shutil
@@ -18,6 +23,8 @@ def main() -> int:
         data = json.load(sys.stdin)
     except Exception:
         return 0
+    if not isinstance(data, dict):
+        return 0
     wt = data.get("worktree_path") or data.get("path") or ""
     if not isinstance(wt, str) or not wt:
         return 0
@@ -29,20 +36,26 @@ def main() -> int:
     repo_name = os.path.basename(repo_root)
     if not repo_name:
         return 0
-    try:
-        res = subprocess.run(
-            [sys.executable, cli, "cache-path", "--no-mkdir", "derived", repo_name, wt],
-            capture_output=True, text=True, timeout=10,
+
+    res = subprocess.run(
+        [sys.executable, cli, "cache-path", "--no-mkdir", "derived", repo_name, wt],
+        capture_output=True, text=True, timeout=10,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode or 0
+
+    slot_dir = os.path.dirname(res.stdout.strip())
+    if os.path.isdir(slot_dir) and not os.path.islink(slot_dir):
+        rec = subprocess.run(
+            [sys.executable, cli, "reclaim", "--min-age-mins", "0", slot_dir],
+            capture_output=True, text=True, timeout=30,
         )
-        if res.returncode == 0 and res.stdout.strip():
-            slot_dir = os.path.dirname(res.stdout.strip())
-            if os.path.isdir(slot_dir):
-                subprocess.run(
-                    [sys.executable, cli, "reclaim", "--min-age-mins", "0", slot_dir],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-                )
-    except Exception:
-        pass
+        if rec.returncode != 0:
+            if rec.stderr.strip():
+                print(rec.stderr.strip(), file=sys.stderr)
+            return rec.returncode
     return 0
 
 

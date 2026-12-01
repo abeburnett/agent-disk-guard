@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--configure", action="store_true", help="Write recommended Simlock TTL + deviceRoot config first")
     p_sim.add_argument("--wait", action="store_true", help="Poll until active Simlock leases reach 0")
     p_sim.add_argument("--poll-secs", type=int, default=30, help="Poll interval when --wait is set")
-    p_sim.add_argument("--dry-run", action="store_true", help="Preview --configure changes without writing")
+    p_sim.add_argument("--dry-run", action="store_true", help="Preview --configure and cutover checks without stopping or deleting anything")
 
     # janitor
     p_jan = sub.add_parser("janitor", help="Run scheduled maintenance (reclaim, prune-captures, archive-logs, worktree prune)")
@@ -168,7 +168,7 @@ def main(argv: list[str] | None = None, bin_path: Path | None = None) -> int:
             rc = configure_simlock(cfg, dry_run=args.dry_run)
             if rc != 0 or args.dry_run:
                 return rc
-        return run_simlock_cutover(cfg, wait=args.wait, poll_secs=args.poll_secs)
+        return run_simlock_cutover(cfg, wait=args.wait, poll_secs=args.poll_secs, dry_run=args.dry_run)
 
     if args.cmd == "janitor":
         return run_janitor(cfg, dry_run=args.dry_run)

@@ -10,22 +10,23 @@ Running 5–15 parallel AI coding agents (Claude Code, Codex, Cursor, Gemini) on
 
 ### Class A — Live-safe reclamation & archiving (runs anytime)
 Operations that inspect live OS state before touching any path:
-- **Fast PID-filtered `lsof`:** Scans all live process working directories (`lsof -n -P -a -d cwd -Fn`) plus open file descriptors for agent, compiler, simulator, and browser processes in batches of 50 PIDs. Avoids full-OS `lsof`, which frequently stalls on macOS resolving network sockets.
+- **NUL-safe user-wide `lsof` (fail-closed):** Scans all live process working directories (`lsof -n -P -a -d cwd -F0n`) plus open descriptors across all processes owned by the current user (`lsof -n -P -u <uid> -F0n`, with `/proc/<pid>/{cwd,fd}` fallback on Linux). If process inspection is incomplete or unavailable, all deletion targets are held fail-closed.
 - **Active build command scan:** Parses `ps -eo pid,args` to hold any cache directory referenced by an active `xcodebuild`, `swiftc`, `cargo`, or test gate invocation.
-- **Staleness guard (`--min-age-mins`):** Holds recently modified directories (default 15m interactive, 48h janitor, >=1h for headless Chrome profiles, >=24h for Chrome `code_sign_clone`) so no tool is ever raced between steps.
-- **Strict allowlist & symlink refusal:** Never runs arbitrary deletion and never follows symlinks; users can keep `Bash(rm -rf *)` denied in Claude Code while giving agents a safe, narrow reclaim command.
-- **SHA-256 verification before unlink:** Every log archive (Dual-Drive) or lossless `.jsonl.gz` compression (Single-Drive) verifies identical SHA-256 digests before removing the original.
+- **Deep staleness guard (`--min-age-mins`):** Walks nested subdirectories without following symlinks and holds recently modified or unreadable directories (default 15m interactive, 48h janitor, >=1h for headless Chrome profiles, >=24h for Chrome `code_sign_clone`).
+- **Strict allowlist, symlink refusal & inode verification:** Only accepts verified rebuildable directory layouts (never regular files, `.git` checkouts, or `SourcePackages`), refuses symlinks at any root/ancestor/leaf, and re-verifies `(st_dev, st_ino)` and open handles immediately before deletion.
+- **Atomic no-clobber SHA-256 verification before unlink:** Every log archive (Dual-Drive) or lossless `.jsonl.gz` compression (Single-Drive) stages into a fresh temp file, verifies identical SHA-256 digests, refuses to overwrite differing existing archives, and re-verifies `(st_dev, st_ino, st_size, st_mtime_ns)` plus open handles before removing the original.
 
 ### Class B — Isolated copy-on-write worktrees (never mutate active checkouts)
-- `hooks/twig-worktree-guard.sh` intercepts raw `git worktree add` (when `git-twig` is installed) and redirects agents to `git twig new`, using APFS `clonefile` so unchanged files consume near-zero additional physical blocks.
-- `hooks/worktree-cache-cleanup.sh` hooks Claude Code's `WorktreeRemove` event to prune that worktree's centralized `BuildCache/<repo>/<slot>` immediately when the worktree exits.
+- `hooks/twig-worktree-guard.py` (registered in `hooks/hooks.json` for `PreToolUse`) parses shell command segments cleanly and redirects raw `git worktree add` (when `git-twig` is installed) to `git twig new`, using APFS/XFS/Btrfs/ReFS copy-on-write so unchanged files consume near-zero additional physical blocks.
+- `hooks/worktree-cache-cleanup.py` is an opt-in helper to invoke from your own custom `WorktreeRemove` hook **after** confirmed worktree deletion to prune that worktree's centralized `BuildCache/<repo>/<slot>` immediately. (The standalone plugin does not register `WorktreeRemove` directly because Claude Code only invokes `WorktreeRemove` for custom `WorktreeCreate`-managed worktrees.)
 - `templates/pre-commit-size-guard.sh` stops multi-megabyte screenshots, `.xcresult` bundles, or evidence directories from ever landing in git history, where every worktree multiplies them.
 
 ### Class C — Zero-lease deferred cutover (Simlock)
-Moving a live iOS simulator device root (`~/.simlock/devices/ios` → external APFS SSD) requires restarting `simlockd`. Killing `simlockd` while a session holds a lease breaks running UI tests.
-- `agent-disk-guard simlock-cutover` queries `~/.simlock/state.db` for active leases (`released_at IS NULL AND expires_at > datetime('now')`).
+Switching Simlock's iOS simulator `deviceRoot` (`~/.simlock/devices/ios` → external APFS SSD) requires restarting `simlockd` onto a fresh external device root and reclaiming the old internal device set. Killing `simlockd` while a session holds a lease breaks running UI tests.
+- `agent-disk-guard simlock-cutover` queries `~/.simlock/state.db` for active leases (failing closed if `state.db` is missing or unreadable).
 - If any lease is active, it exits cleanly with code `10` without disturbing a single process.
-- The daily `launchd` janitor automatically retries `simlock-cutover` until the first 0-lease window, completing the migration hands-free (or pass `--wait` to cut over the moment current leases end).
+- When leases reach `0`, it stops `simlockd`, re-verifies zero leases, moves the old internal root to a temporary staging name, restarts `simlockd`, verifies `simlock config get drivers.ios.deviceRoot` matches the new external root, and removes the staged old internal root only after verification succeeds (restoring it on restart failure).
+- The daily janitor automatically retries `simlock-cutover` until the first 0-lease window (or pass `--wait` to cut over the moment current leases end, or `--dry-run` to preview).
 
 ---
 
