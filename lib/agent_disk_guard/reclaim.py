@@ -371,9 +371,14 @@ def run_reclaim(
         is_headless = why == "orphaned Chrome-headless profile"
         is_bulk = is_clone or is_headless
 
-        # Age check with deep subdirectory walk (fail-closed if unreadable/truncated when min_age > 0)
-        newest, mtime_complete = newest_mtime_checked(real)
-        age_secs = now - newest
+        in_use, reason = is_in_use(real, open_paths, active_build_cmds)
+        if in_use:
+            if (not is_bulk or "open handle" in reason) and not quiet:
+                print(f"  [HOLD: {reason}] {real}", flush=True)
+            held_count += 1
+            continue
+
+        # Age check with full deep subdirectory walk (short-circuits immediately on any recent entry)
         if is_clone:
             req_secs = chrome_clone_secs
         elif is_headless:
@@ -383,17 +388,14 @@ def run_reclaim(
         else:
             req_secs = min_age_mins * 60
 
+        cutoff = (now - req_secs) if req_secs > 0 else None
+        newest, mtime_complete = newest_mtime_checked(real, stop_if_newer_than=cutoff)
+        age_secs = now - newest
+
         if req_secs > 0 and (not mtime_complete or age_secs < req_secs):
             if not is_bulk and not quiet:
                 reason_str = "incomplete age scan" if not mtime_complete else f"recent {age_secs/60:.0f}m < {req_secs/60:.0f}m"
                 print(f"  [HOLD: {reason_str}] {real}", flush=True)
-            held_count += 1
-            continue
-
-        in_use, reason = is_in_use(real, open_paths, active_build_cmds)
-        if in_use:
-            if (not is_bulk or "open handle" in reason) and not quiet:
-                print(f"  [HOLD: {reason}] {real}", flush=True)
             held_count += 1
             continue
 

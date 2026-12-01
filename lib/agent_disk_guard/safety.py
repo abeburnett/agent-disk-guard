@@ -353,14 +353,17 @@ def is_in_use(
     return False, ""
 
 
-def newest_mtime_checked(path: str, max_entries: int = 5000) -> tuple[float, bool]:
+def newest_mtime_checked(path: str, stop_if_newer_than: float | None = None) -> tuple[float, bool]:
     """Walk `path` without following symlinks and return (newest_mtime, scan_complete).
-    Checks nested subdirectories so deep writes (e.g. Chrome `Default/History`) are observed."""
+    Checks nested subdirectories completely so deep writes (e.g. Chrome `Default/History`
+    or Xcode `DerivedData`) are never missed, while short-circuiting immediately when any
+    entry is newer than `stop_if_newer_than`."""
     newest = 0.0
-    visited = 0
     try:
         st = os.lstat(path)
         newest = max(newest, st.st_mtime)
+        if stop_if_newer_than is not None and newest >= stop_if_newer_than:
+            return newest, True
         if not stat.S_ISDIR(st.st_mode):
             return newest, True
         stack = [path]
@@ -369,15 +372,14 @@ def newest_mtime_checked(path: str, max_entries: int = 5000) -> tuple[float, boo
             try:
                 with os.scandir(cur) as it:
                     for entry in it:
-                        visited += 1
-                        if visited > max_entries:
-                            return newest, False
                         try:
                             est = entry.stat(follow_symlinks=False)
                         except OSError:
                             continue
                         if est.st_mtime > newest:
                             newest = est.st_mtime
+                            if stop_if_newer_than is not None and newest >= stop_if_newer_than:
+                                return newest, True
                         if stat.S_ISDIR(est.st_mode):
                             stack.append(entry.path)
             except OSError:
@@ -387,8 +389,8 @@ def newest_mtime_checked(path: str, max_entries: int = 5000) -> tuple[float, boo
     return newest, True
 
 
-def newest_mtime(path: str, max_entries: int = 5000) -> float:
-    newest, _ = newest_mtime_checked(path, max_entries=max_entries)
+def newest_mtime(path: str) -> float:
+    newest, _ = newest_mtime_checked(path)
     return newest
 
 
