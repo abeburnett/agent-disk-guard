@@ -69,10 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--quiet", action="store_true", help="Suppress ok/warning stdout")
 
     # simlock-cutover
-    p_sim = sub.add_parser("simlock-cutover", help="Safely cut over Simlock deviceRoot to external SSD when leases == 0")
+    p_sim = sub.add_parser("simlock-cutover", help="Owner-initiated cutover of Simlock deviceRoot to external SSD when leases == 0")
     p_sim.add_argument("--configure", action="store_true", help="Write recommended Simlock TTL + deviceRoot config first")
     p_sim.add_argument("--wait", action="store_true", help="Poll until active Simlock leases reach 0")
     p_sim.add_argument("--poll-secs", type=int, default=30, help="Poll interval when --wait is set")
+    p_sim.add_argument("--delete-old-root", action="store_true", help="Delete the staged old internal device root after verifying the new external root (default: preserve staged backup)")
     p_sim.add_argument("--dry-run", action="store_true", help="Preview --configure and cutover checks without stopping or deleting anything")
 
     # janitor
@@ -168,7 +169,13 @@ def main(argv: list[str] | None = None, bin_path: Path | None = None) -> int:
             rc = configure_simlock(cfg, dry_run=args.dry_run)
             if rc != 0 or args.dry_run:
                 return rc
-        return run_simlock_cutover(cfg, wait=args.wait, poll_secs=args.poll_secs, dry_run=args.dry_run)
+        return run_simlock_cutover(
+            cfg,
+            wait=args.wait,
+            poll_secs=args.poll_secs,
+            dry_run=args.dry_run,
+            delete_old_root=args.delete_old_root,
+        )
 
     if args.cmd == "janitor":
         return run_janitor(cfg, dry_run=args.dry_run)

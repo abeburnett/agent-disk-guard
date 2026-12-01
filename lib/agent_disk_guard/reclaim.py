@@ -164,19 +164,15 @@ def _validate_target(
             return False, "refused: symlink in ancestry", None, None
         return True, "global Xcode DerivedData", real, st
 
-    # 3. Claude Code / agent temp scratchpad build caches & stale sessions
+    # 3. Claude Code / agent temp scratchpad build caches only (never whole session dirs)
     for claude_tmp in _claude_tmp_roots():
         if is_under(real, claude_tmp):
             if has_symlink_component(abs_target, claude_tmp):
                 return False, "refused: symlink in ancestry", None, None
             if os.path.basename(parent) == "scratchpad" and (
-                base.startswith("dd") or base.startswith("DerivedData")
+                base.startswith("dd") or DERIVED_DIR_RE.match(base)
             ):
                 return True, "agent scratchpad cache", real, st
-            rel = os.path.relpath(real, claude_tmp)
-            parts = rel.split(os.sep)
-            if len(parts) == 2 and re.match(r"^[0-9a-f-]{36}$", parts[1]):
-                return True, "stale agent temp session", real, st
 
     # 4. Obsolete Chrome code_sign_clone.<rand> directories (macOS)
     for croot in _chrome_clone_roots():
@@ -253,15 +249,13 @@ def discover_targets(cfg: dict[str, Any], janitor: bool = False, home: str | Non
             if os.path.basename(os.path.dirname(entry)) != "SourcePackages":
                 found.append(entry)
 
-    # 3. Claude / agent temp scratchpads
+    # 3. Claude / agent temp scratchpad build caches (never whole session directories)
     for claude_tmp in _claude_tmp_roots():
         for pat in (
             os.path.join(claude_tmp, "*", "*", "scratchpad", "dd*"),
             os.path.join(claude_tmp, "*", "*", "scratchpad", "DerivedData*"),
         ):
             found.extend(sorted(glob.glob(pat)))
-        if janitor:
-            found.extend(sorted(glob.glob(os.path.join(claude_tmp, "*", "*"))))
 
     # 4. Global Xcode DerivedData (macOS)
     global_dd = _global_dd_root(real_home)
@@ -352,7 +346,6 @@ def run_reclaim(
 
     chrome_clone_secs = int(reclaim_cfg.get("chrome_clone_min_age_hours", 24)) * 3600
     chrome_headless_secs = int(reclaim_cfg.get("chrome_headless_min_age_mins", 60)) * 60
-    tmp_session_secs = int(reclaim_cfg.get("claude_tmp_session_min_age_hours", 72)) * 3600
 
     for raw in targets:
         ok, why, real, orig_stat = _validate_target(raw, cfg, home=home)
@@ -383,8 +376,6 @@ def run_reclaim(
             req_secs = chrome_clone_secs
         elif is_headless:
             req_secs = max(min_age_mins * 60, chrome_headless_secs)
-        elif why == "stale agent temp session":
-            req_secs = max(min_age_mins * 60, tmp_session_secs)
         else:
             req_secs = min_age_mins * 60
 

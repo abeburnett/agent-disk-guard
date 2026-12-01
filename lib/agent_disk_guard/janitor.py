@@ -10,7 +10,6 @@ from .archives import run_archive_logs
 from .captures import prune_captures
 from .reclaim import run_reclaim
 from .safety import free_gib, internal_volume_mount, is_mounted_writable
-from .simlock_helper import run_simlock_cutover
 
 
 def _log(msg: str) -> None:
@@ -91,9 +90,11 @@ def run_janitor(cfg: dict[str, Any], dry_run: bool = False) -> int:
     # 3. Archive >30d agent logs (Dual-Drive) or compress if opted in (Single-Drive)
     ext = cfg.get("external_drive")
     if ext and not is_mounted_writable(ext):
-        _log(f"external drive {ext} unmounted; skipped log archiving & Simlock cutover")
+        _log(f"external drive {ext} unmounted; skipped log archiving")
     else:
         arch_res = run_archive_logs(cfg, dry_run=dry_run, quiet=True)
+        for msg in arch_res.get("eperm_warnings", []):
+            _log(f"WARN: archive-logs: {msg}")
         if arch_res["files"] or arch_res.get("errors"):
             _log(
                 f"archives ({arch_res['mode']}): {arch_res['files']} file(s), "
@@ -107,15 +108,6 @@ def run_janitor(cfg: dict[str, Any], dry_run: bool = False) -> int:
         pruned_wt = _prune_dead_worktrees(cfg.get("workspace_roots", []))
         if pruned_wt:
             _log(f"worktrees: pruned {pruned_wt} dead registration(s)")
-
-    # 5. Auto-complete staged Simlock external cutover if leases == 0
-    if not dry_run and ext and is_mounted_writable(ext):
-        rc = run_simlock_cutover(cfg, wait=False)
-        if rc == 10:
-            _log("simlock-cutover deferred: active leases present")
-        elif rc != 0:
-            _log(f"simlock-cutover failed with exit code {rc}")
-            had_failure = True
 
     after = free_gib(mount)
     _log(f"agent-disk-guard janitor done (internal free={after:.2f} GiB, delta={after - before:+.2f} GiB, ok={not had_failure})")

@@ -60,7 +60,7 @@ Preview what can be safely reclaimed *while your agents are still running*:
 | --- | --- | --- |
 | **BuildCache & shared SPM** | `~/Library/Caches/agent-disk-guard/BuildCache` + shared `SourcePackages/<repo>` + 48h janitor TTL | `<EXT>/BuildCache` + shared `SourcePackages/<repo>` + **fail-fast exit `2`** if unplugged |
 | **Captures & `.xcresult`** | Bounded locally (`--keep-last 3 --max-age-days 14 --max-gb 10`) | Stored under `<EXT>/Runs` with the same retention bounds (or SHA-256 archive before prune) |
-| **iOS Simulators (`simlock`)** | Tight idle shutdown (10m) & delete TTL (48h) | Switches `deviceRoot` to `<EXT>/Simlock/devices/ios` via zero-lease deferred cutover (reclaims old internal root only after verified restart) |
+| **iOS Simulators (`simlock`)** | Tight idle shutdown (10m) & delete TTL (48h) | Owner-initiated zero-lease cutover (`simlock-cutover [--delete-old-root]`) moves `deviceRoot` to `<EXT>/Simlock/devices/ios` and preserves the staged old root unless `--delete-old-root` is passed |
 | **>30d Agent logs** | Never deleted silently; opt-in lossless `.jsonl.gz` compression (`archive-logs --compress`) | Moved to `<EXT>/AgentArchives/` with SHA-256 verification (Claude `memory/` preserved) |
 
 ---
@@ -131,8 +131,8 @@ chmod +x /path/to/repo/.git/hooks/pre-commit
 | `agent-disk-guard prune-captures [--dry-run]` | Enforce `--keep-last`, `--max-age-days`, and `--max-gb` bounds on captures & `.xcresult` runs |
 | `agent-disk-guard archive-logs [--compress] [--dry-run]` | SHA-256 archive >30d agent logs to external SSD (Dual-Drive) or lossless gzip (Single-Drive) |
 | `agent-disk-guard check [--require-external]` | Preflight disk headroom & mount guard for build scripts and `SessionStart` hooks |
-| `agent-disk-guard simlock-cutover [--configure] [--wait]` | Zero-lease deferred cutover of Simlock's iOS device root onto an external SSD |
-| `agent-disk-guard janitor [--dry-run]` | Daily LaunchAgent routine (`reclaim --janitor`, `prune-captures`, `archive-logs`, `git worktree prune`, auto `simlock-cutover`) |
+| `agent-disk-guard simlock-cutover [--configure] [--wait] [--delete-old-root]` | Owner-initiated zero-lease cutover of Simlock's iOS device root onto an external SSD (preserves staged old root unless `--delete-old-root` is passed) |
+| `agent-disk-guard janitor [--dry-run]` | Daily LaunchAgent routine (`reclaim --janitor`, `prune-captures`, `archive-logs`, `git worktree prune`) |
 | `agent-disk-guard setup [--single-drive \| --external-drive DIR] [--install-janitor]` | Detect hardware profile, write config, and optionally install the daily 04:15 LaunchAgent |
 | `agent-disk-guard doctor` | Display mode, volume headroom, companion tools, and LaunchAgent status |
 

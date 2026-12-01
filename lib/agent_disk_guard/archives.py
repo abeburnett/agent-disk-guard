@@ -9,6 +9,7 @@ Safety guarantees:
 """
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import os
@@ -54,13 +55,16 @@ def _archive_dir_to_external(
     open_paths: set[str],
     dry_run: bool,
     live_recheck: bool = True,
-) -> tuple[int, int, int]:
+    archive_root: str | None = None,
+    quiet: bool = True,
+) -> tuple[int, int, int, str | None]:
     if not os.path.isdir(src_root) or os.path.islink(src_root):
-        return 0, 0, 0
+        return 0, 0, 0, None
     cutoff = time.time() - min_age_days * 86400
     moved_files = 0
     moved_bytes = 0
     errors = 0
+    root_guard = archive_root or dest_base
 
     for root, dirs, files in os.walk(src_root):
         dirs[:] = [
@@ -101,7 +105,27 @@ def _archive_dir_to_external(
                 os.unlink(src)
                 moved_files += 1
                 moved_bytes += st.st_size
-            except (OSError, FileExistsError, RuntimeError):
+            except OSError as e:
+                errors += 1
+                fn_targets = (e.filename, getattr(e, "filename2", None))
+                is_dest_eperm = e.errno == errno.EPERM and (
+                    any(
+                        fn and (fn == root_guard or str(fn).startswith(root_guard + os.sep))
+                        for fn in fn_targets
+                    )
+                    or not os.access(dest_base, os.W_OK)
+                )
+                if is_dest_eperm:
+                    msg = (
+                        f"destination {dest_base} returned EPERM ({e}); "
+                        "skipping remaining files for this archive root (all sources preserved). "
+                        "Background macOS LaunchAgents lack external-volume write permission — "
+                        "run `agent-disk-guard archive-logs` in a foreground terminal to archive."
+                    )
+                    if not quiet:
+                        print(f"  [WARN] {msg}", flush=True)
+                    return moved_files, moved_bytes, errors, msg
+            except (FileExistsError, RuntimeError):
                 errors += 1
 
     if not dry_run:
@@ -116,7 +140,7 @@ def _archive_dir_to_external(
                     os.rmdir(root)
             except OSError:
                 pass
-    return moved_files, moved_bytes, errors
+    return moved_files, moved_bytes, errors, None
 
 
 def _compress_jsonl_in_place(
@@ -246,20 +270,31 @@ def run_archive_logs(
         total_files = 0
         total_bytes = 0
         total_errors = 0
+        eperm_warnings: list[str] = []
         for src, sub, excl in sources:
-            n, b, err = _archive_dir_to_external(
+            n, b, err, eperm_msg = _archive_dir_to_external(
                 src, os.path.join(archive_root, sub), age_days, excl, open_paths, dry_run,
                 live_recheck=live_recheck,
+                archive_root=archive_root,
+                quiet=quiet,
             )
             total_files += n
             total_bytes += b
             total_errors += err
+            if eperm_msg:
+                eperm_warnings.append(eperm_msg)
             if n and not quiet:
                 verb = "WOULD ARCHIVE" if dry_run else "ARCHIVED"
                 print(f"  [{verb}] {n} file(s) ({b/1048576:.1f} MiB) {src} -> {archive_root}/{sub}")
         if not quiet:
             print(f"archive-logs summary: {total_files} file(s), {total_bytes/(1024**3):.2f} GiB")
-        return {"mode": "dual-drive", "files": total_files, "bytes": total_bytes, "errors": total_errors}
+        return {
+            "mode": "dual-drive",
+            "files": total_files,
+            "bytes": total_bytes,
+            "errors": total_errors,
+            "eperm_warnings": eperm_warnings,
+        }
 
     # Single-Drive mode: never delete transcripts silently; only gzip when opted in
     if compress_single_drive or cfg.get("archives", {}).get("single_drive_compress_jsonl", False):

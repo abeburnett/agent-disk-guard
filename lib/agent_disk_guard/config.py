@@ -87,7 +87,6 @@ def default_config(external_drive: str | None = None, home: Path | None = None) 
             "keep_newest_global_derived_data": 5,
             "chrome_clone_min_age_hours": 24,
             "chrome_headless_min_age_mins": 60,
-            "claude_tmp_session_min_age_hours": 72,
         },
         "captures": {
             "keep_last": 3,

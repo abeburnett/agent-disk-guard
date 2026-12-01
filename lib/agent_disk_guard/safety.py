@@ -49,10 +49,11 @@ def has_symlink_component(path: str, root: str | None = None) -> bool:
             return True
     cur = Path(os.path.abspath(path))
     stop = Path(os.path.abspath(root)) if root is not None else None
+    stop_real = os.path.realpath(str(stop)) if stop is not None else None
     while True:
         if cur.is_symlink():
             return True
-        if stop is not None and cur == stop:
+        if stop is not None and (cur == stop or os.path.realpath(str(cur)) == stop_real):
             return False
         parent = cur.parent
         if parent == cur:
@@ -295,33 +296,51 @@ def unpack_live_state(
 
 
 def path_has_open_handles(path: str) -> tuple[bool, bool]:
-    """Targeted single-path open-handle recheck immediately before deletion/unlink.
+    """Targeted open-handle recheck immediately before deletion/unlink.
+    For regular files, checks the exact file directly; for directories, scans
+    user-wide open handles so open descendant files/cwds are never missed.
     Returns (is_open, check_ok). On failure, returns (True, False) fail-closed."""
     if is_windows():
         return False, True
+    real = os.path.realpath(path)
+    is_dir = os.path.isdir(real)
     lsof_bin = shutil.which("lsof")
     if lsof_bin:
         try:
-            res = subprocess.run(
-                [lsof_bin, "-n", "-P", "-F0n", "--", path],
-                capture_output=True,
-                timeout=10,
+            if not is_dir:
+                res = subprocess.run(
+                    [lsof_bin, "-n", "-P", "-F0n", "--", real],
+                    capture_output=True,
+                    timeout=10,
+                )
+                if res.returncode == 0 and res.stdout:
+                    return True, True
+                if res.returncode == 1 and not res.stdout:
+                    return False, True
+                # Non-empty stdout with exit 1 means at least one handle matched
+                if res.stdout:
+                    return True, True
+                return True, False
+            uid = str(os.getuid()) if hasattr(os, "getuid") else None
+            cmd = (
+                [lsof_bin, "-n", "-P", "-u", uid, "-F0n"]
+                if uid is not None
+                else [lsof_bin, "-n", "-P", "-F0n"]
             )
-            if res.returncode == 0 and res.stdout:
-                return True, True
-            if res.returncode == 1 and not res.stdout:
-                return False, True
-            # Non-empty stdout with exit 1 means at least one handle matched
-            if res.stdout:
-                return True, True
-            return True, False
+            res = subprocess.run(cmd, capture_output=True, timeout=20)
+            ok = res.returncode == 0 or (res.returncode == 1 and bool(res.stdout))
+            if not ok:
+                return True, False
+            open_paths = _parse_lsof_nul(res.stdout)
+            prefix = real.rstrip("/") + "/"
+            is_open = any(op == real or op.startswith(prefix) for op in open_paths)
+            return is_open, True
         except Exception:
             return True, False
     if is_linux():
         open_paths, ok = _collect_linux_proc_open_paths()
         if not ok:
             return True, False
-        real = os.path.realpath(path)
         prefix = real.rstrip("/") + "/"
         is_open = any(op == real or op.startswith(prefix) for op in open_paths)
         return is_open, True

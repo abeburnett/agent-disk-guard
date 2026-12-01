@@ -47,7 +47,7 @@ Prevent parallel coding agents (Claude Code, Codex, Cursor, Gemini) from exhaust
    Never commit multi-gigabyte screenshot or evidence folders to git, where every new worktree multiplies them.
 
 6. **Respect live simulator leases.**
-   If `simlock` is installed, check headroom and never restart `simlockd` while leases are active. Use `agent-disk-guard simlock-cutover` (which defers cleanly with exit `10` if leases > 0) or let the daily janitor complete cutover automatically on the next 0-lease window.
+   If `simlock` is installed, check headroom and never restart `simlockd` while leases are active. Run `agent-disk-guard simlock-cutover` explicitly when ready (it defers cleanly with exit `10` if leases > 0, restarts `simlockd` if a post-stop check aborts, and preserves the staged old root unless `--delete-old-root` is passed).
 
 7. **Archive or compress old logs safely.**
    - **Dual-Drive Mode:** `agent-disk-guard archive-logs` moves closed >30-day Claude/Codex transcripts and visualizations (excluding Claude `memory/` folders) to the external SSD with SHA-256 verification before unlinking originals.

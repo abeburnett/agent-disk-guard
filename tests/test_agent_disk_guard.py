@@ -1,6 +1,7 @@
 """Comprehensive test suite for agent-disk-guard (stdlib unittest only)."""
 from __future__ import annotations
 
+import errno
 import gzip
 import json
 import os
@@ -20,7 +21,7 @@ CLI_BIN = REPO_ROOT / "bin" / "agent-disk-guard"
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
-from agent_disk_guard import cli, platform_os, safety, simlock_helper  # noqa: E402
+from agent_disk_guard import cli, janitor, platform_os, safety, simlock_helper  # noqa: E402
 from agent_disk_guard.archives import run_archive_logs  # noqa: E402
 from agent_disk_guard.cache_path import MountGuardError, resolve_path  # noqa: E402
 from agent_disk_guard.captures import prune_captures  # noqa: E402
@@ -212,6 +213,43 @@ class ReclaimSafetyTests(unittest.TestCase):
         self.assertIn("/tmp/dir with spaces", parsed)
         self.assertIn("/tmp/line1\nline2/file.txt", parsed)
 
+    def test_refuses_whole_agent_temp_session_dir_but_allows_scratchpad_dd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            tmp_root = Path(tmp) / "claude-501"
+            sess = tmp_root / "proj-a" / "11111111-2222-3333-4444-555555555555"
+            sp_dd = sess / "scratchpad" / "dd-build"
+            sp_other = sess / "scratchpad" / "notes"
+            for d in (sp_dd, sp_other):
+                d.mkdir(parents=True)
+            cfg = default_config(external_drive=None, home=home)
+            with mock.patch("agent_disk_guard.reclaim._claude_tmp_roots", return_value=[os.path.realpath(tmp_root)]):
+                self.assertFalse(is_allowed_target(str(sess), cfg, home=str(home))[0])
+                self.assertFalse(is_allowed_target(str(sp_other), cfg, home=str(home))[0])
+                ok, why = is_allowed_target(str(sp_dd), cfg, home=str(home))
+                self.assertTrue(ok)
+                self.assertEqual(why, "agent scratchpad cache")
+
+    def test_path_has_open_handles_checks_descendants_for_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root_dir = Path(tmp) / "DerivedData"
+            nested = root_dir / "Build" / "Products"
+            nested.mkdir(parents=True)
+            open_file = nested / "app.dylib"
+            open_file.write_bytes(b"bin")
+            real_open = os.path.realpath(open_file).encode("utf-8")
+            fake_lsof = mock.Mock(returncode=0, stdout=b"p999\x00\nf4\x00n" + real_open + b"\x00\n")
+            with mock.patch("agent_disk_guard.safety.is_windows", return_value=False), \
+                    mock.patch("agent_disk_guard.safety.shutil.which", return_value="/usr/sbin/lsof"), \
+                    mock.patch("agent_disk_guard.safety.subprocess.run", return_value=fake_lsof) as mock_run:
+                is_open, ok = safety.path_has_open_handles(str(root_dir))
+            self.assertTrue(ok)
+            self.assertTrue(is_open)
+            # Must use user-wide lsof (-u) for directories, not `lsof -- <dir>` which only checks the dir inode
+            cmd = mock_run.call_args.args[0]
+            self.assertIn("-u", cmd)
+            self.assertNotIn("--", cmd)
+
 
 class CaptureRetentionTests(unittest.TestCase):
     def test_keep_last_max_age_and_payload_isolated_sha256_archive(self) -> None:
@@ -371,6 +409,41 @@ class ArchiveLogsTests(unittest.TestCase):
             self.assertTrue(gz_path.is_file())
             self.assertEqual(gzip.decompress(gz_path.read_bytes()), payload)
 
+    def test_dual_drive_eperm_logs_once_per_root_and_preserves_all_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            ext = Path(tmp) / "MockSSD"
+            ext.mkdir()
+            pdir = home / ".claude" / "projects" / "p1"
+            pdir.mkdir(parents=True)
+            logs = []
+            for i in range(5):
+                f = pdir / f"old-{i}.jsonl"
+                f.write_text('{"n":1}\n', encoding="utf-8")
+                _set_old_mtime(f, 45 * 86400)
+                logs.append(f)
+
+            cfg = default_config(external_drive=str(ext), home=home)
+            call_count = 0
+
+            def fake_copy(src: str, dst: str, **kwargs: object) -> str:
+                nonlocal call_count
+                call_count += 1
+                raise PermissionError(errno.EPERM, "Operation not permitted", dst)
+
+            with mock.patch("agent_disk_guard.archives.is_mounted_writable", return_value=True), \
+                    mock.patch("agent_disk_guard.archives.verified_copy_file", side_effect=fake_copy):
+                res = run_archive_logs(
+                    cfg, min_age_days=30, home=str(home), live_state=(set(), [], True), quiet=True
+                )
+
+            self.assertEqual(call_count, 1)
+            self.assertEqual(res["files"], 0)
+            self.assertEqual(res["errors"], 1)
+            self.assertEqual(len(res["eperm_warnings"]), 1)
+            for f in logs:
+                self.assertTrue(f.is_file())
+
 
 class SimlockAndSchedulerTests(unittest.TestCase):
     def test_simlock_missing_db_raises_and_dry_run_is_readonly(self) -> None:
@@ -411,6 +484,73 @@ class SimlockAndSchedulerTests(unittest.TestCase):
                 cli.main(["simlock-cutover", "--dry-run"])
             mock_cut.assert_called_once()
             self.assertTrue(mock_cut.call_args.kwargs.get("dry_run"))
+            self.assertFalse(mock_cut.call_args.kwargs.get("delete_old_root"))
+
+    def test_simlock_restarts_daemon_on_post_stop_lease_and_preserves_old_root_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            shome = home / ".simlock"
+            old_root = shome / "devices" / "ios"
+            old_root.mkdir(parents=True)
+            (old_root / "marker.txt").write_text("keep\n", encoding="utf-8")
+            ext = Path(tmp) / "MockSSD"
+            ext.mkdir()
+            new_root = ext / "Simlock" / "devices" / "ios"
+            (shome / "config.json").write_text(
+                json.dumps({"drivers": {"ios": {"deviceRoot": str(new_root)}}}),
+                encoding="utf-8",
+            )
+            cfg = default_config(external_drive=str(ext), home=home)
+
+            # 1. Lease acquired right after stop must restart simlockd and return 10 without touching old_root
+            calls: list[list[str]] = []
+
+            def fake_subproc(cmd: list[str], **kwargs: object) -> mock.Mock:
+                calls.append(cmd)
+                if cmd[:3] == ["simlock", "config", "get"]:
+                    return mock.Mock(returncode=0, stdout=str(new_root) + "\n", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("agent_disk_guard.simlock_helper.simlock_installed", return_value=True), \
+                    mock.patch("agent_disk_guard.simlock_helper.is_mounted_writable", return_value=True), \
+                    mock.patch("agent_disk_guard.simlock_helper.time.sleep"), \
+                    mock.patch("agent_disk_guard.simlock_helper.active_leases", side_effect=[[], [("L1", "req", "2026-12-01")]]), \
+                    mock.patch("agent_disk_guard.simlock_helper.subprocess.run", side_effect=fake_subproc):
+                rc = simlock_helper.run_simlock_cutover(cfg, home=str(home))
+            self.assertEqual(rc, 10)
+            self.assertEqual(calls, [["simlock", "daemon", "stop"], ["simlock", "daemon", "start"]])
+            self.assertTrue(old_root.is_dir())
+
+            # 2. Clean cutover without --delete-old-root preserves staged old root
+            calls.clear()
+            with mock.patch("agent_disk_guard.simlock_helper.simlock_installed", return_value=True), \
+                    mock.patch("agent_disk_guard.simlock_helper.is_mounted_writable", return_value=True), \
+                    mock.patch("agent_disk_guard.simlock_helper.time.sleep"), \
+                    mock.patch("agent_disk_guard.simlock_helper.active_leases", side_effect=[[], []]), \
+                    mock.patch("agent_disk_guard.simlock_helper.subprocess.run", side_effect=fake_subproc):
+                rc2 = simlock_helper.run_simlock_cutover(cfg, delete_old_root=False, home=str(home))
+            self.assertEqual(rc2, 0)
+            self.assertFalse(old_root.exists())
+            staged = list((shome / "devices").glob("ios.cutover-old-*"))
+            self.assertEqual(len(staged), 1)
+            self.assertEqual((staged[0] / "marker.txt").read_text(encoding="utf-8"), "keep\n")
+
+            # 3. Clean cutover WITH --delete-old-root deletes the staged old root
+            old_root.mkdir(parents=True)
+            (old_root / "marker2.txt").write_text("del\n", encoding="utf-8")
+            staged[0].rename(shome / "devices" / "prev-backup")
+            with mock.patch("agent_disk_guard.simlock_helper.simlock_installed", return_value=True), \
+                    mock.patch("agent_disk_guard.simlock_helper.is_mounted_writable", return_value=True), \
+                    mock.patch("agent_disk_guard.simlock_helper.time.sleep"), \
+                    mock.patch("agent_disk_guard.simlock_helper.active_leases", side_effect=[[], []]), \
+                    mock.patch("agent_disk_guard.simlock_helper.subprocess.run", side_effect=fake_subproc):
+                rc3 = simlock_helper.run_simlock_cutover(cfg, delete_old_root=True, home=str(home))
+            self.assertEqual(rc3, 0)
+            self.assertFalse(old_root.exists())
+            self.assertEqual(list((shome / "devices").glob("ios.cutover-old-*")), [])
+
+            # 4. Daily janitor must never invoke simlock cutover automatically
+            self.assertFalse(hasattr(janitor, "run_simlock_cutover"))
 
     def test_scheduler_serialization_handles_special_chars_and_spaces(self) -> None:
         # F-07: '&' in macOS path must produce valid plist XML; spaces & '%' in Linux ExecStart must be quoted

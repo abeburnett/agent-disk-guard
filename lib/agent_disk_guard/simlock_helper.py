@@ -99,15 +99,30 @@ def configure_simlock(cfg: dict[str, Any], dry_run: bool = False) -> int:
     return 0
 
 
+def _restart_daemon() -> bool:
+    res = subprocess.run(["simlock", "daemon", "start"], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(
+            f"simlock-cutover: WARN — failed to restart simlockd ({res.returncode}): "
+            f"{res.stderr.strip() or res.stdout.strip()}"
+        )
+        return False
+    return True
+
+
 def run_simlock_cutover(
     cfg: dict[str, Any],
     wait: bool = False,
     poll_secs: int = 30,
     dry_run: bool = False,
+    delete_old_root: bool = False,
     home: str | None = None,
 ) -> int:
-    """Safely switch simlockd to an external deviceRoot once active leases hit 0,
-    reclaiming the old internal simulator set ONLY after restart on the new root is verified.
+    """Safely switch simlockd to an external deviceRoot once active leases hit 0.
+
+    Owner-initiated only (never triggered automatically by background janitors).
+    Restarts simlockd automatically if any post-stop safety check aborts, and preserves
+    the staged old internal root by default unless `delete_old_root=True`.
 
     Returns:
       0  cutover completed (or already complete / simlock not installed / dry-run preview)
@@ -166,9 +181,14 @@ def run_simlock_cutover(
         time.sleep(poll_secs)
 
     if dry_run:
+        after_action = (
+            "then remove staged old root"
+            if delete_old_root
+            else "and preserve staged old root (pass --delete-old-root to remove)"
+        )
         print(
             f"[DRY-RUN] 0 active leases: would stop simlockd, stage {old_root}, "
-            f"start simlockd on {new_root}, verify config, then remove staged old root."
+            f"start simlockd on {new_root}, verify config, {after_action}."
         )
         return 0
 
@@ -184,18 +204,26 @@ def run_simlock_cutover(
     try:
         post_leases = active_leases(home)
     except RuntimeError as e:
-        print(f"simlock-cutover: ABORTED after stop — {e}")
+        print(f"simlock-cutover: ABORTED after stop — {e}; restarting simlockd...")
+        _restart_daemon()
         return 1
     if post_leases:
-        print(f"simlock-cutover: ABORTED — lease acquired during stop: {post_leases}")
+        print(f"simlock-cutover: ABORTED — lease acquired during stop: {post_leases}; restarting simlockd...")
+        _restart_daemon()
         return 10
 
     # Stage old_root aside rather than deleting before restart & verification succeed
     staged_old = old_root.with_name(f"ios.cutover-old-{os.getpid()}")
     if staged_old.exists():
-        print(f"simlock-cutover: ABORTED — stale staging dir exists: {staged_old}")
+        print(f"simlock-cutover: ABORTED — stale staging dir exists: {staged_old}; restarting simlockd...")
+        _restart_daemon()
         return 1
-    os.rename(old_root, staged_old)
+    try:
+        os.rename(old_root, staged_old)
+    except OSError as e:
+        print(f"simlock-cutover: ABORTED — failed staging {old_root} -> {staged_old}: {e}; restarting simlockd...")
+        _restart_daemon()
+        return 1
 
     print(f"simlock-cutover: starting simlockd on {new_root}...")
     start_res = subprocess.run(["simlock", "daemon", "start"], capture_output=True, text=True)
@@ -216,7 +244,14 @@ def run_simlock_cutover(
         )
         return 1
 
-    print(f"simlock-cutover: verified active root {reported}. Removing staged old root {staged_old}...")
-    shutil.rmtree(staged_old)
+    if delete_old_root:
+        print(f"simlock-cutover: verified active root {reported}. Removing staged old root {staged_old}...")
+        shutil.rmtree(staged_old)
+    else:
+        print(f"simlock-cutover: verified active root {reported}. Preserved staged old root at {staged_old}")
+        print(
+            "Verify simulators on the new external root, then remove that staged directory "
+            "explicitly or re-run with --delete-old-root."
+        )
     print("simlock-cutover: complete.")
     return 0
